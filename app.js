@@ -132,6 +132,10 @@ function show(name) {
     screenName = name;
   }
   paintContinue();
+  if (name === "home") {
+    syncBrowseNavigation();
+    renderContinueWatching();
+  }
 }
 
 function menusOpen() {
@@ -139,6 +143,7 @@ function menusOpen() {
 }
 
 function handleBack() {
+  if (closeBrowseDialogs()) return true;
   if (!screens.setup.hidden) return true;
   if (!screens.person.hidden) {
     show(personReturn);
@@ -164,6 +169,10 @@ function handleBack() {
   const form = document.getElementById("room-form");
   if (form && !form.hidden) {
     form.hidden = true;
+    return true;
+  }
+  if (!screens.home.hidden && browseView !== "home") {
+    navigateBrowse("home");
     return true;
   }
   return false;
@@ -354,9 +363,29 @@ async function enterApp() {
 }
 
 async function loadHome() {
-  const items = await api(`/Users/${session.userId}/Items?IncludeItemTypes=Movie&Recursive=true&SortBy=SortName&Fields=ImageTags`);
-  renderMovies(items.Items || []);
-  renderRooms(rooms);
+  const errorBox = document.getElementById("w-library-error");
+  errorBox.hidden = true;
+  const roomRequest = social("/rooms").then((data) => {
+    browseRoomsLoaded = true;
+    renderRooms(data.rooms || []);
+  }).catch(() => {
+    browseRoomsLoaded = true;
+    document.getElementById("w-rooms-loading").hidden = true;
+  });
+  try {
+    const items = await api(`/Users/${session.userId}/Items?IncludeItemTypes=Movie&Recursive=true&SortBy=SortName&Fields=ImageTags,Overview,Genres,ProductionYear,RunTimeTicks,Container,MediaSources,BackdropImageTags,DateCreated,UserData&EnableUserData=true`);
+    renderMovies(items.Items || []);
+  } catch (error) {
+    browseLibraryState = "error";
+    errorBox.textContent = "Could not load your library. Try opening this page again.";
+    errorBox.hidden = false;
+    document.getElementById("empty").hidden = true;
+    renderHero();
+    throw error;
+  } finally {
+    document.getElementById("w-library-loading").hidden = true;
+    await roomRequest;
+  }
 }
 
 function paintContinue() {
@@ -366,91 +395,6 @@ function paintContinue() {
   bar.hidden = !visible;
   if (!visible) return;
   document.getElementById("continue-title").textContent = (room.source && room.source.title) || room.name;
-}
-
-function renderHero() {
-  const now = document.getElementById("now");
-  const live = rooms.find((entry) => entry.title);
-  const featured = libraryItems.find((item) => (item.Name || "").trim().length > 2) || libraryItems[0];
-  if (live) {
-    now.hidden = false;
-    now.classList.remove("has-art");
-    now.style.backgroundImage = "";
-    document.getElementById("now-kicker").textContent = "Watching now";
-    document.getElementById("now-title").textContent = live.title || live.name;
-    document.getElementById("now-meta").textContent = `${live.hostName} · ${live.paused ? "Paused" : "Live"} · ${live.name}`;
-    document.getElementById("join-now").textContent = "Play";
-    document.getElementById("join-now").onclick = () => joinRoom(live.id);
-    return;
-  }
-  if (featured) {
-    now.hidden = false;
-    now.classList.add("has-art");
-    now.style.backgroundImage = featured.ImageTags && featured.ImageTags.Primary
-      ? `linear-gradient(90deg, rgba(0,0,0,.86), rgba(0,0,0,.28)), url("${SERVER}/Items/${featured.Id}/Images/Primary?maxWidth=900&api_key=${encodeURIComponent(session.token)}")`
-      : "";
-    document.getElementById("now-kicker").textContent = "Featured";
-    document.getElementById("now-title").textContent = featured.Name;
-    document.getElementById("now-meta").textContent = "From your library";
-    document.getElementById("join-now").textContent = "Play";
-    document.getElementById("join-now").onclick = () => playLibraryItem(featured);
-    return;
-  }
-  now.hidden = true;
-}
-
-function renderRooms(list) {
-  rooms = list || [];
-  const box = document.getElementById("rooms");
-  box.innerHTML = "";
-  document.getElementById("rooms-empty").hidden = rooms.length > 0;
-  for (const entry of rooms) {
-    const row = document.createElement("button");
-    row.className = "poster room-poster";
-    row.type = "button";
-    row.innerHTML = `<span class="poster-art"></span><strong></strong><small></small>`;
-    row.querySelector(".poster-art").textContent = (entry.title || entry.name).slice(0, 1).toUpperCase();
-    row.querySelector("strong").textContent = entry.title || entry.name;
-    row.querySelector("small").textContent = entry.title
-      ? `${entry.memberCount} watching · ${entry.name}`
-      : `${entry.memberCount} in room · waiting`;
-    row.addEventListener("click", () => joinRoom(entry.id));
-    box.appendChild(row);
-  }
-  renderHero();
-  paintContinue();
-}
-
-function renderMovies(items) {
-  libraryItems = items || [];
-  const moviesEl = document.getElementById("movies");
-  moviesEl.innerHTML = "";
-  document.getElementById("empty").hidden = libraryItems.length > 0;
-  for (const item of libraryItems) {
-    const row = document.createElement("button");
-    row.className = "poster";
-    row.type = "button";
-    const art = document.createElement("span");
-    art.className = "poster-art";
-    const fallback = document.createElement("span");
-    fallback.className = "poster-fallback";
-    fallback.textContent = item.Name.trim().slice(0, 1).toUpperCase() || "W";
-    art.appendChild(fallback);
-    if (item.ImageTags && item.ImageTags.Primary) {
-      const img = document.createElement("img");
-      img.alt = "";
-      img.src = `${SERVER}/Items/${item.Id}/Images/Primary?maxWidth=360&api_key=${encodeURIComponent(session.token)}`;
-      img.addEventListener("load", () => { fallback.hidden = true; });
-      img.addEventListener("error", () => { img.remove(); fallback.hidden = false; });
-      art.appendChild(img);
-    }
-    const title = document.createElement("strong");
-    title.textContent = item.Name;
-    row.append(art, title);
-    row.addEventListener("click", () => playLibraryItem(item));
-    moviesEl.appendChild(row);
-  }
-  renderHero();
 }
 
 function personStatus(person) {
@@ -471,6 +415,8 @@ function personCard(person, subtitle) {
   const text = document.createElement("div");
   text.innerHTML = `<strong></strong><small></small>`;
   text.querySelector("strong").textContent = person.displayName || person.username;
+  text.querySelector("strong").dir = "auto";
+  text.querySelector("small").dir = "auto";
   const marks = document.createElement("span");
   marks.className = "name-emojis";
   paintEmojis(marks, person.emojis);
@@ -482,11 +428,13 @@ function personCard(person, subtitle) {
 }
 
 function renderPeople(people) {
+  browsePeople = people || [];
   const box = document.getElementById("people");
   box.innerHTML = "";
   for (const person of people || []) {
     box.appendChild(personCard({ ...person, online: true }));
   }
+  if (rooms.length) renderRooms(rooms);
 }
 
 function renderRequestList(target, requests, incoming) {
@@ -559,6 +507,7 @@ function renderFriends(payload) {
   }
   const empty = document.getElementById("profile-requests-empty");
   if (empty) empty.hidden = (friendsState.incoming || []).length > 0;
+  renderBrowseFriends();
 }
 
 async function loadFriends() {
@@ -1221,6 +1170,7 @@ async function enterRoom(next) {
   const sourceKey = JSON.stringify((room && room.source) || null);
   const nextKey = JSON.stringify(next.source || null);
   const changed = !room || room.id !== next.id || sourceKey !== nextKey;
+  if (changed && room) saveWatchHistory(true);
   room = next;
   rememberPlayback(next.playback);
   resetChatLog();
@@ -1270,6 +1220,7 @@ async function playLibraryItem(item) {
 
 async function leaveCurrentRoom() {
   if (!room) return;
+  saveWatchHistory(true);
   abortLocalUpload();
   resetUploadRecovery();
   const roomId = room.id;
@@ -1350,6 +1301,8 @@ function addChat(message, announce) {
   body.querySelector("strong").appendChild(marks);
   body.querySelector("time").textContent = stamp;
   body.querySelector("p").textContent = message.text;
+  body.querySelector("p").dir = "auto";
+  body.querySelector("strong").dir = "auto";
   row.append(img.hidden ? mark : img, body);
   chatLog.appendChild(row);
   chatLog.scrollTop = chatLog.scrollHeight;
@@ -1580,6 +1533,7 @@ function connectSocket() {
   socket.addEventListener("message", async (event) => {
     const data = JSON.parse(event.data);
     if (data.type === "hello") {
+      browseRoomsLoaded = true;
       renderPeople(data.people || []);
       renderRooms(data.rooms || []);
       if (data.friends) renderFriends(data.friends);
@@ -1726,6 +1680,7 @@ function fileToJpeg(file) {
 }
 
 function logout(showLogin = true) {
+  saveWatchHistory(true);
   abortLocalUpload();
   resetUploadRecovery();
   if (screens.player.classList.contains("is-fullscreen")) setFullscreen(false);
@@ -1742,6 +1697,7 @@ function logout(showLogin = true) {
   profile = null;
   currentItem = null;
   room = null;
+  resetBrowseState();
   if (showLogin) show("login");
 }
 
@@ -1878,16 +1834,8 @@ document.getElementById("profile-back").addEventListener("click", () => show(pro
 document.getElementById("profile-logout").addEventListener("click", () => logout(true));
 document.getElementById("tab-me").addEventListener("click", () => document.getElementById("open-profile").click());
 document.getElementById("continue").addEventListener("click", () => show("player"));
-document.querySelectorAll(".nf-tabbar [data-jump]").forEach((button) => {
-  button.addEventListener("click", () => {
-    show("home");
-    document.querySelectorAll(".nf-tabbar button").forEach((item) => item.classList.remove("on"));
-    button.classList.add("on");
-    const target = button.dataset.jump === "home"
-      ? document.getElementById("home")
-      : document.getElementById(button.dataset.jump);
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
-  });
+document.querySelectorAll("[data-jump]").forEach((button) => {
+  button.addEventListener("click", () => navigateBrowse(button.dataset.jump));
 });
 
 document.getElementById("profile-file").addEventListener("change", async (event) => {
@@ -1930,27 +1878,67 @@ document.getElementById("logout").addEventListener("click", () => logout(true));
 
 document.getElementById("room-create-toggle").addEventListener("click", () => {
   const form = document.getElementById("room-form");
-  form.hidden = !form.hidden;
+  if (form.hidden) openRoomDialog();
+  else closeRoomDialog();
 });
 
 document.getElementById("room-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (browseRoomSubmitting) return;
   const errorBox = document.getElementById("room-error");
   errorBox.hidden = true;
+  const type = document.getElementById("w-room-media-type").value;
+  const selected = type === "library"
+    ? libraryItems.find((item) => item.Id === document.getElementById("w-room-library").value)
+    : null;
+  const file = type === "upload" ? document.getElementById("w-room-upload").files[0] : null;
+  const submit = document.getElementById("w-room-submit");
   try {
+    if (type === "library" && !selected) throw new Error("Choose a video from your library.");
+    if (type === "upload" && !file) throw new Error("Choose a video file to upload.");
+    if (file) {
+      const extension = file.name.includes(".") ? `.${file.name.split(".").pop().toLowerCase()}` : "";
+      if (![".mp4", ".mkv", ".avi", ".mov", ".webm"].includes(extension)) {
+        throw new Error("Upload an MP4, MKV, AVI, MOV, or WebM video.");
+      }
+    }
+    browseRoomSubmitting = true;
+    submit.disabled = true;
+    submit.textContent = "Creating…";
     const data = await social("/rooms", {
       method: "POST",
       body: JSON.stringify({
         name: document.getElementById("room-name").value.trim(),
-        url: document.getElementById("room-link").value.trim(),
+        url: type === "link" ? document.getElementById("room-link").value.trim() : "",
       }),
     });
+    let next = data.room;
+    let mediaError = "";
+    if (selected) {
+      try {
+        const changed = await social(`/rooms/${next.id}/source`, {
+          method: "POST",
+          body: JSON.stringify({ itemId: selected.Id, title: selected.Name }),
+        });
+        next = changed.room;
+      } catch (error) {
+        mediaError = `Room created, but the video could not be added. ${error.message}`;
+      }
+    }
     document.getElementById("room-form").reset();
     document.getElementById("room-form").hidden = true;
-    await enterRoom(data.room);
+    browseRoomSubmitting = false;
+    closeRoomDialog();
+    await enterRoom(next);
+    if (mediaError) showToast(mediaError, true);
+    if (file) uploadVideo(file);
   } catch (error) {
     errorBox.hidden = false;
     errorBox.textContent = error.message;
+  } finally {
+    browseRoomSubmitting = false;
+    submit.disabled = false;
+    submit.textContent = "Create Room";
   }
 });
 

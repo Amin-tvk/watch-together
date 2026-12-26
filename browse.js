@@ -1,0 +1,858 @@
+/* Phase 1 browsing views. Uses the existing session, API, and room handlers. */
+let browseView = "home";
+let browsePeople = [];
+let browseLibraryState = "loading";
+let browseRoomsLoaded = false;
+let browseLibraryFilter = "all";
+let browseHomeFilter = "all";
+let browseLayout = "grid";
+let browseSelectedMedia = null;
+let browseHistorySavedAt = 0;
+let browseRoomSubmitting = false;
+let browseProfileCache = new Map();
+
+const w = (id) => document.getElementById(id);
+
+function wEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function wText(tag, className, text) {
+  const node = wEl(tag, className, text);
+  node.dir = "auto";
+  return node;
+}
+
+function wIcon(name) {
+  const paths = {
+    play: '<path d="m8 5 11 7-11 7z" fill="currentColor" stroke="none"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+    film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+    users: '<circle cx="9" cy="8" r="3"/><path d="M3 20v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1M16 5a3 3 0 0 1 0 6M18 14a4 4 0 0 1 3 4v2"/>',
+  };
+  const span = document.createElement("span");
+  span.className = "w-icon-wrap";
+  span.setAttribute("aria-hidden", "true");
+  span.innerHTML = `<svg class="w-icon" viewBox="0 0 24 24">${paths[name] || paths.film}</svg>`;
+  return span;
+}
+
+function wButton(label, className, action) {
+  const button = wEl("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", action);
+  return button;
+}
+
+async function wRun(action, button) {
+  if (button) {
+    if (button.disabled) return;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+  }
+  try {
+    await action();
+  } catch (error) {
+    showToast(error.message || "Something went wrong. Try again.", false);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
+  }
+}
+
+function wNormalize(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .replace(/[يى]/g, "ی")
+    .replace(/ك/g, "ک")
+    .replace(/[\u200c\u200d]/g, " ")
+    .toLocaleLowerCase()
+    .trim();
+}
+
+function wDuration(seconds) {
+  seconds = Number(seconds) || 0;
+  if (seconds <= 0) return "";
+  if (seconds < 60) return `${Math.max(1, Math.round(seconds))} sec`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} hr ${rest} min` : `${hours} hr`;
+}
+
+function wItemDuration(item) {
+  return Number(item && item.RunTimeTicks) ? Number(item.RunTimeTicks) / TICKS : 0;
+}
+
+function wFormat(item) {
+  const source = (item.MediaSources || [])[0] || {};
+  const container = item.Container || source.Container || "";
+  return String(container).split(",")[0].trim().toUpperCase();
+}
+
+function wMeta(item) {
+  return [
+    item.ProductionYear ? String(item.ProductionYear) : "",
+    wDuration(wItemDuration(item)),
+    wFormat(item),
+  ].filter(Boolean);
+}
+
+function wImage(item, wide = false) {
+  if (!item || !session) return "";
+  const id = encodeURIComponent(item.Id);
+  const token = encodeURIComponent(session.token);
+  if (wide && Array.isArray(item.BackdropImageTags) && item.BackdropImageTags.length) {
+    return `${SERVER}/Items/${id}/Images/Backdrop/0?maxWidth=1600&api_key=${token}`;
+  }
+  if (item.ImageTags && item.ImageTags.Primary) {
+    return `${SERVER}/Items/${id}/Images/Primary?maxWidth=${wide ? 1200 : 480}&api_key=${token}`;
+  }
+  return "";
+}
+
+function wTone(value) {
+  let hash = 0;
+  for (const char of String(value || "")) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return hash % 5;
+}
+
+function wArtwork(item, title, wide = false) {
+  const art = wEl("span", `w-art w-tone-${wTone((item && item.Id) || title)}`);
+  const fallback = wEl("span", "w-art-fallback");
+  fallback.setAttribute("aria-hidden", "true");
+  const symbol = wEl("span", "w-art-symbol");
+  symbol.appendChild(wIcon("film"));
+  fallback.append(symbol, wText("span", "w-art-title", title || "Watch"));
+  art.appendChild(fallback);
+  const url = wImage(item, wide);
+  if (url) {
+    const img = wEl("img");
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.src = url;
+    img.addEventListener("load", () => { fallback.hidden = true; });
+    img.addEventListener("error", () => { img.remove(); fallback.hidden = false; });
+    art.appendChild(img);
+  }
+  return art;
+}
+
+function wRoomItem(entry) {
+  if (!entry || !entry.title) return null;
+  return libraryItems.find((item) => item.Name === entry.title) || null;
+}
+
+function wHost(entry) {
+  const online = browsePeople.find((person) => person.userId === entry.hostId);
+  const friend = (friendsState.friends || []).find((person) => person.userId === entry.hostId);
+  const member = room && (room.members || []).find((person) => person.userId === entry.hostId);
+  const own = profile && profile.userId === entry.hostId ? profile : null;
+  const cached = browseProfileCache.get(entry.hostId);
+  return online || own || member || friend || cached || {
+    userId: entry.hostId,
+    displayName: entry.hostName || "Host",
+    avatar: "",
+  };
+}
+
+function wAvatar(person) {
+  const wrap = wEl("span", "w-avatar");
+  const img = wEl("img");
+  img.alt = "";
+  const fallback = wEl("span", "w-avatar-fallback");
+  paintAvatar(img, fallback, person.avatar, person.displayName || person.username);
+  wrap.append(img.hidden ? fallback : img);
+  return wrap;
+}
+
+function wSetButtonLabel(button, label, icon) {
+  button.replaceChildren();
+  if (icon) button.appendChild(wIcon(icon));
+  button.appendChild(wEl("span", "", label));
+}
+
+function navigateBrowse(target) {
+  const views = {
+    home: "w-home-view",
+    "rooms-section": "rooms-section",
+    "library-section": "library-section",
+    "friends-section": "w-friends-view",
+  };
+  if (!views[target]) target = "home";
+  browseView = target;
+  w("home").dataset.view = target;
+  for (const [key, id] of Object.entries(views)) w(id).hidden = key !== target;
+  show("home");
+  syncBrowseNavigation();
+  if (target === "home") renderContinueWatching();
+  window.scrollTo(0, 0);
+}
+
+function syncBrowseNavigation() {
+  document.querySelectorAll("[data-jump]").forEach((button) => {
+    const active = button.dataset.jump === browseView;
+    button.classList.toggle("on", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+}
+
+function closeBrowseDialogs() {
+  let closed = false;
+  for (const id of ["w-room-dialog", "w-media-dialog"]) {
+    const dialog = w(id);
+    if (dialog && dialog.open) {
+      if (id === "w-room-dialog") closeRoomDialog();
+      else dialog.close();
+      closed = true;
+    }
+  }
+  return closed;
+}
+
+function openBrowseDialog(id) {
+  const dialog = w(id);
+  if (!dialog.open) dialog.showModal();
+}
+
+function renderHero() {
+  const now = w("now");
+  const live = rooms.find((entry) => entry.title);
+  const featured = libraryItems.find((item) => (item.Name || "").trim().length > 2) || libraryItems[0];
+  const item = live ? wRoomItem(live) : featured;
+  const art = w("w-hero-art");
+  const play = w("join-now");
+  const together = w("w-hero-together");
+
+  if (!live && !featured) {
+    now.hidden = true;
+    w("w-home-loading").hidden = browseLibraryState !== "loading";
+    w("w-home-empty").hidden = browseLibraryState === "loading";
+    return;
+  }
+
+  now.hidden = false;
+  w("w-home-loading").hidden = true;
+  w("w-home-empty").hidden = true;
+  const title = live ? (live.title || live.name) : featured.Name;
+  art.replaceChildren(wArtwork(item, title, true));
+  w("now-title").textContent = title;
+
+  if (live) {
+    w("now-kicker").textContent = live.paused ? "Featured room" : "Watching now";
+    w("now-meta").replaceChildren(
+      wText("bdi", "", live.hostName), document.createTextNode(" · "),
+      wText("bdi", "", live.paused ? "Paused" : "Live"), document.createTextNode(" · "),
+      wText("bdi", "", live.name)
+    );
+    w("w-hero-description").textContent = (item && item.Overview)
+      || `${live.memberCount} ${live.memberCount === 1 ? "person is" : "people are"} in this room. Join them and watch in sync.`;
+    wSetButtonLabel(play, room && room.id === live.id ? "Return to room" : "Join room", "play");
+    play.onclick = () => wRun(() => openBrowseRoom(live.id), play);
+    together.hidden = true;
+    return;
+  }
+
+  w("now-kicker").textContent = "Featured";
+  w("now-meta").textContent = wMeta(featured).join("  ·  ") || "From your library";
+  w("w-hero-description").textContent = featured.Overview
+    || ((featured.Genres || []).length ? featured.Genres.join(" · ") : "From your library. Start watching on your own or invite friends to join you.");
+  wSetButtonLabel(play, "Play", "play");
+  play.onclick = () => wRun(() => playLibraryItem(featured), play);
+  together.hidden = false;
+  wSetButtonLabel(together, "Watch Together");
+  together.onclick = () => openRoomDialog({ item: featured });
+}
+
+async function openBrowseRoom(roomId) {
+  if (room && room.id === roomId) {
+    show("player");
+    return;
+  }
+  await joinRoom(roomId);
+}
+
+function wRoomCard(entry) {
+  const card = wEl("article", "w-room-card");
+  const mine = Boolean(room && room.id === entry.id);
+  const join = wButton("", "w-room-cover", () => wRun(() => openBrowseRoom(entry.id), join));
+  join.setAttribute("aria-label", `${mine ? "Return to" : "Join"} ${entry.name}`);
+  join.appendChild(wArtwork(wRoomItem(entry), entry.title || entry.name, true));
+  const hostOnline = browsePeople.some((person) => person.userId === entry.hostId);
+  const status = wEl("span", `w-badge w-room-status${hostOnline || entry.memberCount > 0 ? " is-online" : ""}`);
+  status.append(wEl("span", "w-status-dot"), document.createTextNode(
+    entry.title ? (entry.paused ? "Paused" : "Live") : (hostOnline ? "Host online" : "Waiting")
+  ));
+  join.appendChild(status);
+  const count = wEl("span", "w-badge w-room-count");
+  count.append(wIcon("users"), document.createTextNode(String(entry.memberCount || 0)));
+  count.setAttribute("aria-label", `${entry.memberCount || 0} participants`);
+  join.appendChild(count);
+
+  const body = wEl("div", "w-room-body");
+  body.appendChild(wText("h3", "w-room-title", entry.name));
+  body.appendChild(wText("p", "w-room-media", entry.title || "No video selected yet"));
+
+  const host = wEl("div", "w-room-host");
+  host.appendChild(wAvatar(wHost(entry)));
+  const hostCopy = wEl("div", "w-room-host-copy");
+  hostCopy.appendChild(wText("span", "", entry.hostName || "Host"));
+  hostCopy.appendChild(wEl("small", "", hostOnline ? "Host online" : "Host offline"));
+  host.appendChild(hostCopy);
+  const privacy = wEl("span", "w-room-privacy", "Private server");
+  privacy.title = "Visible to all signed-in users on this private server";
+  host.appendChild(privacy);
+
+  const footer = wEl("div", "w-room-footer");
+  footer.appendChild(wEl("span", "w-muted", `${entry.memberCount || 0} ${entry.memberCount === 1 ? "participant" : "participants"}`));
+  const action = wButton(mine ? "Return" : "Join room", `w-btn w-btn-small ${mine ? "w-btn-secondary" : "w-btn-primary"}`,
+    () => wRun(() => openBrowseRoom(entry.id), action));
+  footer.appendChild(action);
+  body.append(host, footer);
+  card.append(join, body);
+  return card;
+}
+
+function renderRooms(list) {
+  rooms = list || [];
+  if (list && list.length) browseRoomsLoaded = true;
+  const query = wNormalize(w("w-room-search").value);
+  const matches = (entry) => !query || wNormalize(`${entry.name} ${entry.title || ""} ${entry.hostName || ""}`).includes(query);
+  const mine = rooms.filter((entry) => room && entry.id === room.id);
+  const others = rooms.filter((entry) => !room || entry.id !== room.id);
+  const visibleMine = mine.filter(matches);
+  const visibleOthers = others.filter(matches);
+
+  w("w-my-rooms").replaceChildren(...visibleMine.map(wRoomCard));
+  w("rooms").replaceChildren(...visibleOthers.map(wRoomCard));
+  w("w-my-rooms-empty").hidden = visibleMine.length > 0;
+  w("w-my-rooms-empty").textContent = query && mine.length
+    ? "Your room doesn't match this search."
+    : "You're not in a room yet.";
+  w("rooms-empty").hidden = visibleOthers.length > 0;
+  w("rooms-empty").textContent = query
+    ? "No rooms match your search."
+    : mine.length ? "There are no other active rooms." : "No rooms yet. Create one so others can join.";
+  w("w-room-count").textContent = `${rooms.length} ${rooms.length === 1 ? "room" : "rooms"}`;
+  w("w-rooms-loading").hidden = browseRoomsLoaded;
+
+  const homeRooms = [...mine, ...others].slice(0, 3);
+  w("w-home-rooms").replaceChildren(...homeRooms.map(wRoomCard));
+  w("w-home-rooms-empty").hidden = homeRooms.length > 0;
+  renderHero();
+  paintContinue();
+}
+
+function wCategories() {
+  const genres = new Set();
+  for (const item of libraryItems) {
+    for (const genre of item.Genres || []) {
+      if (genre) genres.add(`genre:${genre}`);
+    }
+  }
+  if (genres.size) {
+    return [...genres].sort((a, b) => a.localeCompare(b)).map((value) => ({
+      value, label: value.slice(6),
+    }));
+  }
+  const formats = new Set(libraryItems.map(wFormat).filter(Boolean));
+  return [...formats].sort().map((format) => ({ value: `format:${format}`, label: format }));
+}
+
+function wFilterItems(query, filter) {
+  const needle = wNormalize(query);
+  return libraryItems.filter((item) => {
+    const haystack = wNormalize([item.Name, item.OriginalTitle, ...(item.Genres || []), item.ProductionYear].filter(Boolean).join(" "));
+    if (needle && !haystack.includes(needle)) return false;
+    if (filter === "all") return true;
+    if (filter.startsWith("genre:")) return (item.Genres || []).includes(filter.slice(6));
+    if (filter.startsWith("format:")) return wFormat(item) === filter.slice(7);
+    return true;
+  });
+}
+
+function wRenderFilters(container, selected, onSelect) {
+  const categories = wCategories();
+  container.replaceChildren();
+  if (!categories.length) return;
+  for (const category of [{ value: "all", label: "All" }, ...categories]) {
+    const button = wButton(category.label, "w-chip", () => {
+      onSelect(category.value);
+      const replacement = [...container.children].find((child) => child.textContent === category.label);
+      if (replacement) replacement.focus({ preventScroll: true });
+    });
+    button.dir = "auto";
+    button.setAttribute("aria-pressed", String(category.value === selected));
+    container.appendChild(button);
+  }
+}
+
+function wMediaCard(item) {
+  const card = wEl("article", "w-media-card");
+  const open = wButton("", "w-media-open", () => openMediaDetails(item));
+  open.setAttribute("aria-label", `View details for ${item.Name}`);
+  open.appendChild(wArtwork(item, item.Name));
+  const overlay = wEl("span", "w-media-overlay");
+  overlay.append(wIcon("info"), wEl("span", "", "View details"));
+  open.appendChild(overlay);
+  const duration = wDuration(wItemDuration(item));
+  if (duration) open.appendChild(wEl("span", "w-media-duration", duration));
+
+  const body = wEl("div", "w-media-body");
+  const title = wButton(item.Name, "w-media-title", () => openMediaDetails(item));
+  title.dir = "auto";
+  title.title = item.Name;
+  const meta = [item.ProductionYear ? String(item.ProductionYear) : "", wFormat(item), duration].filter(Boolean);
+  body.append(title, wEl("p", "w-media-meta", meta.join(" · ") || "Movie"));
+  if (item.Overview) body.appendChild(wText("p", "w-media-summary", item.Overview));
+
+  const actions = wEl("div", "w-media-actions");
+  const play = wButton("", "w-icon-btn w-play-small", () => wRun(() => playLibraryItem(item), play));
+  play.appendChild(wIcon("play"));
+  play.setAttribute("aria-label", `Play ${item.Name}`);
+  play.title = "Play";
+  const add = wButton("Add to room", "w-btn w-btn-ghost w-btn-small", () => wRun(() => addMediaToRoom(item), add));
+  actions.append(play, add);
+  body.appendChild(actions);
+  card.append(open, body);
+  return card;
+}
+
+function renderMovies(items) {
+  libraryItems = items || [];
+  browseLibraryState = "ready";
+  const valid = new Set(["all", ...wCategories().map((category) => category.value)]);
+  if (!valid.has(browseLibraryFilter)) browseLibraryFilter = "all";
+  if (!valid.has(browseHomeFilter)) browseHomeFilter = "all";
+  renderLibraryViews();
+  renderRooms(rooms);
+  renderContinueWatching();
+}
+
+function renderLibraryViews() {
+  const items = wFilterItems(w("w-library-search").value, browseLibraryFilter);
+  const sort = w("w-library-sort").value;
+  items.sort((a, b) => {
+    let result = 0;
+    if (sort === "recent") result = String(b.DateCreated || "").localeCompare(String(a.DateCreated || ""));
+    else if (sort === "year") result = (b.ProductionYear || 0) - (a.ProductionYear || 0);
+    else if (sort === "duration") result = wItemDuration(b) - wItemDuration(a);
+    return result || String(a.Name || "").localeCompare(String(b.Name || ""));
+  });
+  const movies = w("movies");
+  movies.classList.toggle("is-list", browseLayout === "list");
+  movies.replaceChildren(...items.map(wMediaCard));
+  w("empty").hidden = items.length > 0 || browseLibraryState === "loading";
+  w("empty").textContent = libraryItems.length
+    ? "No videos match your search or filter."
+    : "No movies on the server yet. Create a room to upload a video or play a direct link.";
+  w("w-library-count").textContent = items.length === libraryItems.length
+    ? `${libraryItems.length} ${libraryItems.length === 1 ? "video" : "videos"} in your library`
+    : `${items.length} of ${libraryItems.length} videos`;
+
+  const home = wFilterItems(w("w-home-search").value, browseHomeFilter);
+  w("w-home-movies").replaceChildren(...home.slice(0, 6).map(wMediaCard));
+  w("w-home-library-empty").hidden = home.length > 0 || browseLibraryState === "loading";
+  w("w-home-library-empty").querySelector("p").textContent = libraryItems.length
+    ? "No videos match your search or filter."
+    : "No movies on the server yet. Create a room to upload a video or play a direct link.";
+
+  wRenderFilters(w("w-library-filters"), browseLibraryFilter, (value) => {
+    browseLibraryFilter = value;
+    renderLibraryViews();
+  });
+  wRenderFilters(w("w-home-filters"), browseHomeFilter, (value) => {
+    browseHomeFilter = value;
+    renderLibraryViews();
+  });
+}
+
+function renderBrowseFriends() {
+  const online = (friendsState.friends || []).filter((person) => person.online);
+  w("w-home-friends").replaceChildren(...online.map((person) => personCard(person)));
+  w("w-home-friends-empty").hidden = online.length > 0;
+}
+
+function openMediaDetails(item) {
+  browseSelectedMedia = item;
+  w("w-media-art").replaceChildren(wArtwork(item, item.Name, true));
+  w("w-media-title").textContent = item.Name;
+  w("w-media-meta").textContent = wMeta(item).join(" · ");
+  w("w-media-genres").replaceChildren(...(item.Genres || []).map((genre) => wText("span", "w-tag", genre)));
+  w("w-media-description").textContent = item.Overview || "No description is available for this video.";
+  w("w-media-error").hidden = true;
+  w("w-media-add").textContent = room ? "Add to current room" : "Add to room";
+  openBrowseDialog("w-media-dialog");
+
+  const userId = session && session.userId;
+  if (!userId) return;
+  api(`/Users/${encodeURIComponent(userId)}/Items/${encodeURIComponent(item.Id)}?Fields=Overview,Genres,MediaSources`)
+    .then((details) => {
+      if (!details || browseSelectedMedia !== item || !w("w-media-dialog").open) return;
+      const merged = { ...item, ...details };
+      w("w-media-meta").textContent = wMeta(merged).join(" · ");
+      w("w-media-genres").replaceChildren(...(merged.Genres || []).map((genre) => wText("span", "w-tag", genre)));
+      w("w-media-description").textContent = merged.Overview || "No description is available for this video.";
+    })
+    .catch(() => {
+      // The library entry already provides the available details.
+    });
+}
+
+async function addMediaToRoom(item) {
+  if (w("w-media-dialog").open) w("w-media-dialog").close();
+  if (room) {
+    await playLibraryItem(item);
+    return;
+  }
+  openRoomDialog({ item });
+}
+
+function updateRoomMediaFields() {
+  const type = w("w-room-media-type").value;
+  w("w-room-library-field").hidden = type !== "library";
+  w("w-room-link-field").hidden = type !== "link";
+  w("w-room-upload-field").hidden = type !== "upload";
+  w("room-link").required = type === "link";
+  w("w-room-library").required = type === "library";
+  w("w-room-upload").required = type === "upload";
+}
+
+function openRoomDialog(options = {}) {
+  const form = w("room-form");
+  form.reset();
+  w("room-error").hidden = true;
+  const select = w("w-room-library");
+  select.replaceChildren(...libraryItems.map((item) => {
+    const option = wEl("option", "", item.Name);
+    option.value = item.Id;
+    return option;
+  }));
+  select.querySelectorAll("option").forEach(() => {});
+  w("w-room-media-type").querySelector('option[value="library"]').disabled = libraryItems.length === 0;
+  if (options.item) {
+    w("w-room-media-type").value = "library";
+    select.value = options.item.Id;
+    w("room-name").value = String(options.item.Name || "").slice(0, 40);
+  } else {
+    w("w-room-media-type").value = options.type || "none";
+  }
+  w("w-room-leave-note").hidden = !room;
+  updateRoomMediaFields();
+  form.hidden = false;
+  openBrowseDialog("w-room-dialog");
+  w("room-name").focus();
+}
+
+function closeRoomDialog() {
+  if (browseRoomSubmitting) return;
+  w("room-form").hidden = true;
+  const dialog = w("w-room-dialog");
+  if (dialog.open) dialog.close();
+}
+
+function wHistoryKey() {
+  return session && session.userId ? `watch-history:${session.userId}` : "";
+}
+
+function readWatchHistory() {
+  const key = wHistoryKey();
+  if (!key) return [];
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveWatchHistory(force = false) {
+  if (!session || !room || !room.source || !video.currentSrc) return;
+  if (video.readyState < 2) return;
+  const now = Date.now();
+  if (!force && now - browseHistorySavedAt < 5000) return;
+  const position = playbackTime();
+  const duration = playbackDuration();
+  if (!Number.isFinite(position) || position < 1) return;
+  const source = room.source;
+  let key = "";
+  if (source.kind === "library") key = `library:${source.itemId}`;
+  else if (source.kind === "link" && source.url) key = `link:${source.url}`;
+  else if (source.kind === "upload") key = `upload:${source.uploadId}`;
+  if (!key) return;
+
+  const history = readWatchHistory().filter((entry) => entry.key !== key);
+  if (!video.ended && !(duration > 0 && position / duration > 0.95)) {
+    const entry = {
+      key,
+      kind: source.kind,
+      title: source.title || room.name,
+      position,
+      duration: duration || 0,
+      at: now,
+      roomId: room.id,
+    };
+    if (source.kind === "library") entry.itemId = source.itemId;
+    if (source.kind === "link") entry.url = source.url;
+    if (source.kind === "upload") entry.uploadId = source.uploadId;
+    history.unshift(entry);
+  }
+  history.sort((a, b) => b.at - a.at);
+  try {
+    localStorage.setItem(wHistoryKey(), JSON.stringify(history.slice(0, 20)));
+    browseHistorySavedAt = now;
+  } catch {
+    // Storage may be unavailable in private browsing.
+  }
+}
+
+function wRelativeTime(timestamp) {
+  if (!timestamp) return "";
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 60) return "Just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hr ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} ${days === 1 ? "day" : "days"} ago`;
+  return new Date(timestamp).toLocaleDateString();
+}
+
+function continueEntries() {
+  const entries = new Map();
+  for (const entry of readWatchHistory()) {
+    if (entry.kind === "library" && !libraryItems.some((item) => item.Id === entry.itemId)) continue;
+    if (entry.kind === "upload") {
+      const active = room && room.id === entry.roomId && room.source && room.source.uploadId === entry.uploadId;
+      if (!active) continue;
+    }
+    entries.set(entry.key, entry);
+  }
+  for (const item of libraryItems) {
+    const data = item.UserData || {};
+    const position = Number(data.PlaybackPositionTicks || 0) / TICKS;
+    if (position <= 0) continue;
+    const key = `library:${item.Id}`;
+    const at = data.LastPlayedDate ? Date.parse(data.LastPlayedDate) || 0 : 0;
+    const existing = entries.get(key);
+    if (!existing || at > existing.at) {
+      entries.set(key, {
+        key, kind: "library", itemId: item.Id, title: item.Name,
+        position, duration: wItemDuration(item), at,
+      });
+    }
+  }
+  return [...entries.values()].sort((a, b) => b.at - a.at).slice(0, 12);
+}
+
+function renderContinueWatching() {
+  const list = w("w-continue-list");
+  if (!list) return;
+  const entries = session ? continueEntries() : [];
+  list.replaceChildren(...entries.map((entry) => {
+    const item = entry.kind === "library" ? libraryItems.find((movie) => movie.Id === entry.itemId) : null;
+    const card = wButton("", "w-continue-card", () => wRun(() => resumeWatchHistory(entry), card));
+    card.setAttribute("aria-label", `Continue watching ${entry.title}`);
+    const cover = wEl("span", "w-continue-cover");
+    cover.appendChild(wArtwork(item, entry.title, true));
+    const play = wEl("span", "w-continue-play");
+    play.appendChild(wIcon("play"));
+    cover.appendChild(play);
+    if (entry.duration > 0) {
+      const progress = wEl("span", "w-progress");
+      const fill = wEl("span");
+      fill.style.width = `${Math.min(100, Math.max(0, entry.position / entry.duration * 100))}%`;
+      progress.appendChild(fill);
+      cover.appendChild(progress);
+    }
+    const body = wEl("span", "w-continue-body");
+    body.appendChild(wText("strong", "", entry.title));
+    const details = [];
+    if (entry.duration > 0) details.push(`${wDuration(Math.max(1, entry.duration - entry.position))} left`);
+    if (entry.at) details.push(wRelativeTime(entry.at));
+    body.appendChild(wEl("small", "", details.join(" · ")));
+    card.append(cover, body);
+    return card;
+  }));
+  w("w-continue-empty").hidden = entries.length > 0;
+}
+
+async function resumeWatchHistory(entry) {
+  const current = room && room.source;
+  if (current) {
+    const same = (entry.kind === "library" && current.kind === "library" && current.itemId === entry.itemId)
+      || (entry.kind === "link" && current.kind === "link" && current.url === entry.url)
+      || (entry.kind === "upload" && current.kind === "upload" && current.uploadId === entry.uploadId);
+    if (same) {
+      show("player");
+      return;
+    }
+  }
+
+  if (entry.kind === "upload") {
+    showToast("This uploaded video is no longer available.", false);
+    renderContinueWatching();
+    return;
+  }
+
+  // Joining or changing a shared room would change playback for everyone there.
+  // Resume in a new room when the current room has other participants.
+  if (room && (room.members || []).length > 1) {
+    const created = await social("/rooms", {
+      method: "POST",
+      body: JSON.stringify({ name: String(entry.title || "Watch together").slice(0, 40) }),
+    });
+    room = created.room;
+  }
+
+  if (entry.kind === "library") {
+    const item = libraryItems.find((movie) => movie.Id === entry.itemId);
+    if (!item) throw new Error("This video is no longer in your library.");
+    await playLibraryItem(item);
+  } else if (entry.kind === "link") {
+    if (!room) {
+      const created = await social("/rooms", {
+        method: "POST",
+        body: JSON.stringify({ name: String(entry.title || "Watch together").slice(0, 40), url: entry.url }),
+      });
+      await enterRoom(created.room);
+    } else {
+      const data = await social(`/rooms/${room.id}/source`, {
+        method: "POST",
+        body: JSON.stringify({ url: entry.url }),
+      });
+      await enterRoom(data.room);
+    }
+  }
+
+  const roomId = room && room.id;
+  const sourceKey = JSON.stringify(room && room.source);
+  const restore = () => {
+    if (!room || room.id !== roomId || JSON.stringify(room.source) !== sourceKey) return;
+    const position = Math.max(0, Number(entry.position) || 0);
+    seekTo(position);
+    sendSocket({ type: "playback", paused: video.paused, position });
+  };
+  if (video.readyState >= 1 && !switchingQuality) {
+    // Wait for the newly selected source to load.
+    video.addEventListener("loadedmetadata", restore, { once: true });
+  } else {
+    video.addEventListener("loadedmetadata", restore, { once: true });
+  }
+}
+
+function resetBrowseState() {
+  for (const id of ["w-room-dialog", "w-media-dialog"]) {
+    const dialog = w(id);
+    if (dialog && dialog.open) dialog.close();
+  }
+  w("room-form").hidden = true;
+  browseView = "home";
+  w("home").dataset.view = "home";
+  for (const id of ["w-home-view", "rooms-section", "library-section", "w-friends-view"]) {
+    w(id).hidden = id !== "w-home-view";
+  }
+  browsePeople = [];
+  browseRoomsLoaded = false;
+  browseLibraryState = "loading";
+  browseLibraryFilter = "all";
+  browseHomeFilter = "all";
+  libraryItems = [];
+  rooms = [];
+  for (const id of ["w-home-search", "w-library-search", "w-room-search"]) w(id).value = "";
+  for (const id of ["w-home-rooms", "w-home-movies", "w-home-friends", "w-continue-list", "movies", "rooms", "w-my-rooms", "w-hero-art"]) {
+    w(id).replaceChildren();
+  }
+  syncBrowseNavigation();
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.querySelectorAll("[data-browse]").forEach((button) => {
+    button.addEventListener("click", () => navigateBrowse(button.dataset.browse));
+  });
+  document.querySelectorAll("[data-create-room]").forEach((button) => {
+    button.addEventListener("click", () => openRoomDialog());
+  });
+  w("w-brand").addEventListener("click", () => navigateBrowse("home"));
+  w("w-nav-profile").addEventListener("click", () => w("open-profile").click());
+  w("w-room-search").addEventListener("input", () => renderRooms(rooms));
+  w("w-library-search").addEventListener("input", renderLibraryViews);
+  w("w-home-search").addEventListener("input", renderLibraryViews);
+  w("w-library-sort").addEventListener("change", renderLibraryViews);
+
+  const setLayout = (layout) => {
+    browseLayout = layout;
+    w("w-grid-view").setAttribute("aria-pressed", String(layout === "grid"));
+    w("w-list-view").setAttribute("aria-pressed", String(layout === "list"));
+    w("movies").classList.toggle("is-list", layout === "list");
+  };
+  w("w-grid-view").addEventListener("click", () => setLayout("grid"));
+  w("w-list-view").addEventListener("click", () => setLayout("list"));
+
+  w("w-room-media-type").addEventListener("change", updateRoomMediaFields);
+  w("w-room-close").addEventListener("click", closeRoomDialog);
+  w("w-room-cancel").addEventListener("click", closeRoomDialog);
+  w("w-media-close").addEventListener("click", () => w("w-media-dialog").close());
+  for (const id of ["w-room-dialog", "w-media-dialog"]) {
+    const dialog = w(id);
+    dialog.addEventListener("click", (event) => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+        if (id === "w-room-dialog") closeRoomDialog();
+        else dialog.close();
+      }
+    });
+    dialog.addEventListener("cancel", (event) => {
+      if (id === "w-room-dialog") {
+        event.preventDefault();
+        closeRoomDialog();
+      }
+    });
+  }
+
+  w("w-media-play").addEventListener("click", () => {
+    const item = browseSelectedMedia;
+    if (!item) return;
+    const button = w("w-media-play");
+    wRun(async () => {
+      try {
+        await playLibraryItem(item);
+        w("w-media-dialog").close();
+      } catch (error) {
+        w("w-media-error").textContent = error.message;
+        w("w-media-error").hidden = false;
+      }
+    }, button);
+  });
+  w("w-media-add").addEventListener("click", () => {
+    if (browseSelectedMedia) {
+      const item = browseSelectedMedia;
+      wRun(() => addMediaToRoom(item), w("w-media-add"));
+    }
+  });
+  w("w-library-upload").addEventListener("click", () => {
+    if (room) {
+      show("player");
+      w("upload-file").click();
+    } else {
+      openRoomDialog({ type: "upload" });
+    }
+  });
+
+  video.addEventListener("timeupdate", () => {
+    if (!video.paused) saveWatchHistory(false);
+  });
+  video.addEventListener("pause", () => saveWatchHistory(true));
+  video.addEventListener("ended", () => saveWatchHistory(true));
+  window.addEventListener("pagehide", () => saveWatchHistory(true));
+});
