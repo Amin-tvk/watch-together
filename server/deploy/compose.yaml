@@ -1,0 +1,69 @@
+name: watch
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: watch-jellyfin
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    volumes:
+      - ./config:/config
+      - ./cache:/cache
+      - ./media:/media
+    environment:
+      - TZ=Asia/Tehran
+      - JELLYFIN_PublishedServerUrl=http://212.80.24.140:8096
+
+  media-worker:
+    build:
+      context: ./media-worker
+      dockerfile: Dockerfile
+    image: watch-media-worker:9.1
+    container_name: watch-media-worker
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: ${WATCH_MEDIA_CPUS:-2.0}
+    mem_limit: ${WATCH_MEDIA_MEMORY:-2g}
+    memswap_limit: ${WATCH_MEDIA_MEMORY:-2g}
+    pids_limit: 128
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 1024
+      core: 0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    volumes:
+      - /opt/watch/uploads/incoming:/data/incoming:ro
+      - /opt/watch/uploads/jobs:/data/jobs:ro
+      - /opt/watch/uploads/processed:/data/processed:rw
+      - /opt/watch/uploads/worker:/data/worker:rw
+      - /opt/watch/social/media_worker.py:/app/media_worker.py:ro
+    environment:
+      - WATCH_UPLOAD_ROOT=/data
+      - WATCH_MEDIA_THREADS=${WATCH_MEDIA_THREADS:-2}
+      - WATCH_UPLOAD_MIN_FREE_BYTES=${WATCH_UPLOAD_MIN_FREE_BYTES:-2147483648}
+      - WATCH_UPLOAD_QUOTA_BYTES=${WATCH_UPLOAD_QUOTA_BYTES:-16106127360}
+      - WATCH_MEDIA_MAX_DURATION=${WATCH_MEDIA_MAX_DURATION:-43200}
+      - WATCH_MEDIA_JOB_TIMEOUT=${WATCH_MEDIA_JOB_TIMEOUT:-21600}
+      - PYTHONDONTWRITEBYTECODE=1
+    healthcheck:
+      test: ["CMD", "python3", "/app/media_worker.py", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+    <SurfaceView
+        android:id="@+id/surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+    <TextView
+        android:id="@+id/subtitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:layout_marginBottom="108dp"
+        android:gravity="center"
+        android:paddingHorizontal="24dp"
+        android:shadowColor="#CC000000"
+        android:shadowRadius="8"
+        android:textColor="#FFFFFF"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+    <LinearLayout
+        android:id="@+id/roomTop"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#99000000"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="12dp">
+        <Button
+            android:id="@+id/roomBack"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:background="@android:color/transparent"
+            android:text="Back"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF" />
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+            <TextView
+                android:id="@+id/roomTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/roomStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#D0D3DA"
+                android:textSize="12sp" />
+        </LinearLayout>
+        <Button
+            android:id="@+id/roomChat"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:background="@drawable/field"
+            android:text="Chat"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF" />
+    </LinearLayout>
+    <LinearLayout
+        android:id="@+id/centerControls"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:orientation="horizontal">
+        <Button
+            android:id="@+id/skipBack"
+            android:layout_width="64dp"
+            android:layout_height="48dp"
+            android:background="@android:color/transparent"
+            android:text="-10"
+            android:textColor="#FFFFFF" />
+        <Button
+            android:id="@+id/centerPlay"
+            android:layout_width="68dp"
+            android:layout_height="68dp"
+            android:background="@drawable/primary"
+            android:text="Play"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF" />
+        <Button
+            android:id="@+id/skipForward"
+            android:layout_width="64dp"
+            android:layout_height="48dp"
+            android:background="@android:color/transparent"
+            android:text="+10"
+            android:textColor="#FFFFFF" />
+    </LinearLayout>
+    <LinearLayout
+        android:id="@+id/roomChrome"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="#E6121418"
+        android:orientation="vertical"
+        android:padding="10dp">
+        <SeekBar
+            android:id="@+id/seek"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="1000" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <Button
+                android:id="@+id/playToggle"
+                android:layout_width="72dp"
+                android:layout_height="42dp"
+                android:background="@drawable/primary"
+                android:text="Play"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+            <TextView
+                android:id="@+id/timeLabel"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="00:00 / 00:00"
+                android:textColor="#FFFFFF" />
+            <Button
+                android:id="@+id/qualityButton"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:background="@drawable/field"
+                android:text="Auto"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+            <Button
+                android:id="@+id/subsButton"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginLeft="6dp"
+                android:background="@drawable/field"
+                android:text="CC"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+        <Button
+            android:id="@+id/roomLeave"
+            android:layout_width="match_parent"
+            android:layout_height="42dp"
+            android:layout_marginTop="6dp"
+            android:background="@android:color/transparent"
+            android:text="Leave room"
+            android:textAllCaps="false"
+            android:textColor="#F2F3F5" />
+    </LinearLayout>
+    <LinearLayout
+        android:id="@+id/chatPanel"
+        android:layout_width="match_parent"
+        android:layout_height="280dp"
+        android:layout_gravity="bottom"
+        android:background="#F214161C"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:visibility="gone">
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+            <LinearLayout
+                android:id="@+id/chatLog"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <EditText
+                android:id="@+id/chatText"
+                android:layout_width="0dp"
+                android:layout_height="46dp"
+                android:layout_weight="1"
+                android:background="@drawable/field"
+                android:hint="Write a message"
+                android:paddingHorizontal="12dp"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#949BA4" />
+            <Button
+                android:id="@+id/chatSend"
+                android:layout_width="wrap_content"
+                android:layout_height="46dp"
+                android:layout_marginLeft="8dp"
+                android:background="@drawable/primary"
+                android:text="Send"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+    </LinearLayout>
+    <TextView
+        android:id="@+id/roomNotice"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="72dp"
+        android:background="@drawable/card"
+        android:padding="10dp"
+        android:textColor="#FFFFFF"
+        android:visibility="gone" />
+</FrameLayout>
