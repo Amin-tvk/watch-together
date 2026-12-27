@@ -10,6 +10,14 @@ let browseSelectedMedia = null;
 let browseHistorySavedAt = 0;
 let browseRoomSubmitting = false;
 let browseProfileCache = new Map();
+const browseRenderCache = new Map();
+
+function wChanged(key, data) {
+  const signature = JSON.stringify(data);
+  if (browseRenderCache.get(key) === signature) return false;
+  browseRenderCache.set(key, signature);
+  return true;
+}
 
 const w = (id) => document.getElementById(id);
 
@@ -225,17 +233,19 @@ function openBrowseDialog(id) {
 
 function renderHero() {
   const now = w("now");
-  const live = rooms.find((entry) => entry.title);
+  const live = (room && rooms.find((entry) => entry.id === room.id && entry.title))
+    || rooms.find((entry) => entry.title);
   const featured = libraryItems.find((item) => (item.Name || "").trim().length > 2) || libraryItems[0];
   const item = live ? wRoomItem(live) : featured;
   const art = w("w-hero-art");
   const play = w("join-now");
-  const together = w("w-hero-together");
+  const explore = w("w-hero-together");
 
   if (!live && !featured) {
     now.hidden = true;
     w("w-home-loading").hidden = browseLibraryState !== "loading";
     w("w-home-empty").hidden = browseLibraryState === "loading";
+    browseRenderCache.delete("hero");
     return;
   }
 
@@ -243,9 +253,16 @@ function renderHero() {
   w("w-home-loading").hidden = true;
   w("w-home-empty").hidden = true;
   const title = live ? (live.title || live.name) : featured.Name;
+  const current = Boolean(live && room && room.id === live.id);
+  if (!wChanged("hero", [live, item, current, Boolean(room), session && session.userId])) return;
+
   art.replaceChildren(wArtwork(item, title, true));
   w("now-title").textContent = title;
+  explore.hidden = false;
+  wSetButtonLabel(explore, "Explore Library");
+  explore.onclick = () => navigateBrowse("library-section");
 
+  let description = "";
   if (live) {
     w("now-kicker").textContent = live.paused ? "Featured room" : "Watching now";
     w("now-meta").replaceChildren(
@@ -253,23 +270,19 @@ function renderHero() {
       wText("bdi", "", live.paused ? "Paused" : "Live"), document.createTextNode(" · "),
       wText("bdi", "", live.name)
     );
-    w("w-hero-description").textContent = (item && item.Overview)
-      || `${live.memberCount} ${live.memberCount === 1 ? "person is" : "people are"} in this room. Join them and watch in sync.`;
-    wSetButtonLabel(play, room && room.id === live.id ? "Return to room" : "Join room", "play");
+    description = (item && item.Overview) || "";
+    wSetButtonLabel(play, "Watch Together", "play");
     play.onclick = () => wRun(() => openBrowseRoom(live.id), play);
-    together.hidden = true;
-    return;
+  } else {
+    w("now-kicker").textContent = "From your library";
+    w("now-meta").textContent = wMeta(featured).join("  ·  ");
+    description = featured.Overview || "";
+    wSetButtonLabel(play, "Watch Together", "play");
+    play.onclick = () => openRoomDialog({ item: featured });
   }
-
-  w("now-kicker").textContent = "Featured";
-  w("now-meta").textContent = wMeta(featured).join("  ·  ") || "From your library";
-  w("w-hero-description").textContent = featured.Overview
-    || ((featured.Genres || []).length ? featured.Genres.join(" · ") : "From your library. Start watching on your own or invite friends to join you.");
-  wSetButtonLabel(play, "Play", "play");
-  play.onclick = () => wRun(() => playLibraryItem(featured), play);
-  together.hidden = false;
-  wSetButtonLabel(together, "Watch Together");
-  together.onclick = () => openRoomDialog({ item: featured });
+  w("now-meta").hidden = !w("now-meta").textContent;
+  w("w-hero-description").textContent = description;
+  w("w-hero-description").hidden = !description;
 }
 
 async function openBrowseRoom(roomId) {
@@ -278,6 +291,17 @@ async function openBrowseRoom(roomId) {
     return;
   }
   await joinRoom(roomId);
+}
+
+function wRoomParticipants(entry) {
+  const participants = new Map();
+  if (room && room.id === entry.id) {
+    for (const person of room.members || []) participants.set(person.userId, person);
+  }
+  for (const person of browsePeople) {
+    if (person.roomId === entry.id) participants.set(person.userId, person);
+  }
+  return [...participants.values()];
 }
 
 function wRoomCard(entry) {
@@ -307,16 +331,33 @@ function wRoomCard(entry) {
   hostCopy.appendChild(wText("span", "", entry.hostName || "Host"));
   hostCopy.appendChild(wEl("small", "", hostOnline ? "Host online" : "Host offline"));
   host.appendChild(hostCopy);
-  const privacy = wEl("span", "w-room-privacy", "Private server");
-  privacy.title = "Visible to all signed-in users on this private server";
-  host.appendChild(privacy);
+  body.appendChild(host);
 
   const footer = wEl("div", "w-room-footer");
-  footer.appendChild(wEl("span", "w-muted", `${entry.memberCount || 0} ${entry.memberCount === 1 ? "participant" : "participants"}`));
-  const action = wButton(mine ? "Return" : "Join room", `w-btn w-btn-small ${mine ? "w-btn-secondary" : "w-btn-primary"}`,
+  const participation = wEl("div", "w-room-participants");
+  const participants = wRoomParticipants(entry);
+  if (participants.length) {
+    const stack = wEl("span", "w-avatar-stack");
+    for (const person of participants.slice(0, 3)) {
+      const avatar = wAvatar(person);
+      const name = person.displayName || person.username || "Participant";
+      avatar.title = name;
+      avatar.dataset.tooltip = name;
+      avatar.setAttribute("role", "img");
+      avatar.setAttribute("aria-label", name);
+      stack.appendChild(avatar);
+    }
+    if (participants.length > 3) {
+      stack.appendChild(wEl("span", "w-avatar w-avatar-more", `+${participants.length - 3}`));
+    }
+    participation.appendChild(stack);
+  }
+  participation.appendChild(wEl("span", "w-muted", `${entry.memberCount || 0} ${entry.memberCount === 1 ? "participant" : "participants"}`));
+  footer.appendChild(participation);
+  const action = wButton(mine ? "Return to room" : "Join Room", `w-btn w-btn-small ${mine ? "w-btn-secondary" : "w-btn-primary"}`,
     () => wRun(() => openBrowseRoom(entry.id), action));
   footer.appendChild(action);
-  body.append(host, footer);
+  body.appendChild(footer);
   card.append(join, body);
   return card;
 }
@@ -326,29 +367,56 @@ function renderRooms(list) {
   if (list && list.length) browseRoomsLoaded = true;
   const query = wNormalize(w("w-room-search").value);
   const matches = (entry) => !query || wNormalize(`${entry.name} ${entry.title || ""} ${entry.hostName || ""}`).includes(query);
-  const mine = rooms.filter((entry) => room && entry.id === room.id);
-  const others = rooms.filter((entry) => !room || entry.id !== room.id);
+  const mine = rooms.filter((entry) => (room && entry.id === room.id)
+    || (session && entry.hostId === session.userId));
+  const others = rooms.filter((entry) => !mine.includes(entry));
   const visibleMine = mine.filter(matches);
-  const visibleOthers = others.filter(matches);
+  const visibleActive = rooms.filter(matches);
 
-  w("w-my-rooms").replaceChildren(...visibleMine.map(wRoomCard));
-  w("rooms").replaceChildren(...visibleOthers.map(wRoomCard));
+  const render = (id, entries) => {
+    const data = entries.map((entry) => {
+      const item = wRoomItem(entry);
+      const host = wHost(entry);
+      return [
+        entry, Boolean(room && room.id === entry.id),
+        item && [item.Id, item.ImageTags, item.BackdropImageTags],
+        [host.userId, host.displayName, host.avatar],
+        browsePeople.some((person) => person.userId === entry.hostId),
+        wRoomParticipants(entry).map((person) => [person.userId, person.displayName, person.username, person.avatar]),
+      ];
+    });
+    if (wChanged(id, data)) w(id).replaceChildren(...entries.map(wRoomCard));
+  };
+  render("w-my-rooms", visibleMine);
+  render("rooms", visibleActive);
   w("w-my-rooms-empty").hidden = visibleMine.length > 0;
   w("w-my-rooms-empty").textContent = query && mine.length
     ? "Your room doesn't match this search."
     : "You're not in a room yet.";
-  w("rooms-empty").hidden = visibleOthers.length > 0;
+  w("rooms-empty").hidden = visibleActive.length > 0 || !browseRoomsLoaded;
   w("rooms-empty").textContent = query
     ? "No rooms match your search."
-    : mine.length ? "There are no other active rooms." : "No rooms yet. Create one so others can join.";
+    : "No rooms yet. Create one so others can join.";
   w("w-room-count").textContent = `${rooms.length} ${rooms.length === 1 ? "room" : "rooms"}`;
   w("w-rooms-loading").hidden = browseRoomsLoaded;
 
   const homeRooms = [...mine, ...others].slice(0, 3);
-  w("w-home-rooms").replaceChildren(...homeRooms.map(wRoomCard));
-  w("w-home-rooms-empty").hidden = homeRooms.length > 0;
+  render("w-home-rooms", homeRooms);
+  w("w-home-rooms-empty").hidden = homeRooms.length > 0 || !browseRoomsLoaded;
   renderHero();
   paintContinue();
+  renderQuickStart();
+}
+
+function renderQuickStart() {
+  if (!w("w-start")) return;
+  const description = room
+    ? "Paste a direct video link to play it in your current room."
+    : "Paste a direct video link to create a room. Anyone signed in can join.";
+  w("w-start-description").textContent = description;
+  if (!w("w-quick-link-submit").disabled) {
+    w("w-quick-link-submit").textContent = room ? "Play in current room" : "Play link";
+  }
 }
 
 function wCategories() {
@@ -358,13 +426,14 @@ function wCategories() {
       if (genre) genres.add(`genre:${genre}`);
     }
   }
-  if (genres.size) {
-    return [...genres].sort((a, b) => a.localeCompare(b)).map((value) => ({
-      value, label: value.slice(6),
-    }));
-  }
   const formats = new Set(libraryItems.map(wFormat).filter(Boolean));
-  return [...formats].sort().map((format) => ({ value: `format:${format}`, label: format }));
+  const categories = [...genres].sort((a, b) => a.localeCompare(b)).map((value) => ({
+    value, label: value.slice(6),
+  }));
+  if (!genres.size || formats.size > 1) {
+    for (const format of [...formats].sort()) categories.push({ value: `format:${format}`, label: format });
+  }
+  return categories;
 }
 
 function wFilterItems(query, filter) {
@@ -381,6 +450,7 @@ function wFilterItems(query, filter) {
 
 function wRenderFilters(container, selected, onSelect) {
   const categories = wCategories();
+  if (!wChanged(container.id, [categories, selected])) return;
   container.replaceChildren();
   if (!categories.length) return;
   for (const category of [{ value: "all", label: "All" }, ...categories]) {
@@ -449,8 +519,8 @@ function renderLibraryViews() {
   });
   const movies = w("movies");
   movies.classList.toggle("is-list", browseLayout === "list");
-  movies.replaceChildren(...items.map(wMediaCard));
-  w("empty").hidden = items.length > 0 || browseLibraryState === "loading";
+  if (wChanged("movies", [items, session && session.userId])) movies.replaceChildren(...items.map(wMediaCard));
+  w("empty").hidden = items.length > 0 || browseLibraryState === "loading" || browseLibraryState === "error";
   w("empty").textContent = libraryItems.length
     ? "No videos match your search or filter."
     : "No movies on the server yet. Create a room to upload a video or play a direct link.";
@@ -459,7 +529,9 @@ function renderLibraryViews() {
     : `${items.length} of ${libraryItems.length} videos`;
 
   const home = wFilterItems(w("w-home-search").value, browseHomeFilter);
-  w("w-home-movies").replaceChildren(...home.slice(0, 6).map(wMediaCard));
+  if (wChanged("w-home-movies", [home.slice(0, 6), session && session.userId])) {
+    w("w-home-movies").replaceChildren(...home.slice(0, 6).map(wMediaCard));
+  }
   w("w-home-library-empty").hidden = home.length > 0 || browseLibraryState === "loading";
   w("w-home-library-empty").querySelector("p").textContent = libraryItems.length
     ? "No videos match your search or filter."
@@ -477,7 +549,9 @@ function renderLibraryViews() {
 
 function renderBrowseFriends() {
   const online = (friendsState.friends || []).filter((person) => person.online);
-  w("w-home-friends").replaceChildren(...online.map((person) => personCard(person)));
+  if (wChanged("w-home-friends", online)) {
+    w("w-home-friends").replaceChildren(...online.map((person) => personCard(person)));
+  }
   w("w-home-friends-empty").hidden = online.length > 0;
 }
 
@@ -536,7 +610,7 @@ function openRoomDialog(options = {}) {
     option.value = item.Id;
     return option;
   }));
-  select.querySelectorAll("option").forEach(() => {});
+  select.querySelectorAll("option").forEach((option) => { option.dir = "auto"; });
   w("w-room-media-type").querySelector('option[value="library"]').disabled = libraryItems.length === 0;
   if (options.item) {
     w("w-room-media-type").value = "library";
@@ -762,6 +836,12 @@ function resetBrowseState() {
     w(id).hidden = id !== "w-home-view";
   }
   browsePeople = [];
+  browseRenderCache.clear();
+  browseSelectedMedia = null;
+  w("w-quick-link-input").value = "";
+  w("w-quick-link-error").hidden = true;
+  w("w-rooms-error").hidden = true;
+  w("w-library-error").hidden = true;
   browseRoomsLoaded = false;
   browseLibraryState = "loading";
   browseLibraryFilter = "all";
@@ -797,6 +877,68 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   w("w-grid-view").addEventListener("click", () => setLayout("grid"));
   w("w-list-view").addEventListener("click", () => setLayout("list"));
+
+  w("w-start-library").addEventListener("click", () => {
+    if (libraryItems.length) openRoomDialog({ type: "library" });
+    else navigateBrowse("library-section");
+  });
+  w("w-start-upload").addEventListener("click", () => w("w-library-upload").click());
+  w("w-rooms-link").addEventListener("click", () => {
+    openRoomDialog({ type: "link" });
+    w("room-link").focus();
+  });
+  w("w-quick-link").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = w("w-quick-link-input");
+    const errorBox = w("w-quick-link-error");
+    const button = w("w-quick-link-submit");
+    errorBox.hidden = true;
+    const url = input.value.trim();
+    wRun(async () => {
+      try {
+        let parsed;
+        try { parsed = new URL(url); } catch {
+          throw new Error("Enter a direct http or https video link.");
+        }
+        if (!["http:", "https:"].includes(parsed.protocol)) {
+          throw new Error("Enter a direct http or https video link.");
+        }
+        if (browseRoomSubmitting) return;
+        browseRoomSubmitting = true;
+        button.textContent = "Opening…";
+        let data;
+        if (room) {
+          data = await social(`/rooms/${room.id}/source`, {
+            method: "POST",
+            body: JSON.stringify({ url }),
+          });
+        } else {
+          let name = parsed.pathname.split("/").filter(Boolean).pop() || parsed.hostname;
+          try { name = decodeURIComponent(name); } catch {
+            // Use the original filename if it cannot be decoded.
+          }
+          name = name.replace(/\.[^.]+$/, "").trim();
+          if (name.length < 2) name = "Watch together";
+          data = await social("/rooms", {
+            method: "POST",
+            body: JSON.stringify({ name: name.slice(0, 40), url }),
+          });
+        }
+        input.value = "";
+        await enterRoom(data.room);
+      } catch (error) {
+        errorBox.textContent = error.message || "Could not open that video link.";
+        errorBox.hidden = false;
+      } finally {
+        browseRoomSubmitting = false;
+        button.disabled = false;
+        renderQuickStart();
+      }
+    }, button);
+  });
+  for (const id of ["w-library-retry", "w-rooms-retry"]) {
+    w(id).addEventListener("click", () => wRun(() => loadHome(), w(id)));
+  }
 
   w("w-room-media-type").addEventListener("change", updateRoomMediaFields);
   w("w-room-close").addEventListener("click", closeRoomDialog);

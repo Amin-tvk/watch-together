@@ -363,27 +363,35 @@ async function enterApp() {
 }
 
 async function loadHome() {
+  const requestSession = session;
   const errorBox = document.getElementById("w-library-error");
+  const roomsError = document.getElementById("w-rooms-error");
   errorBox.hidden = true;
+  roomsError.hidden = true;
   const roomRequest = social("/rooms").then((data) => {
+    if (session !== requestSession) return;
     browseRoomsLoaded = true;
+    roomsError.hidden = true;
     renderRooms(data.rooms || []);
   }).catch(() => {
+    if (session !== requestSession) return;
     browseRoomsLoaded = true;
-    document.getElementById("w-rooms-loading").hidden = true;
+    roomsError.hidden = false;
+    renderRooms(rooms);
   });
   try {
     const items = await api(`/Users/${session.userId}/Items?IncludeItemTypes=Movie&Recursive=true&SortBy=SortName&Fields=ImageTags,Overview,Genres,ProductionYear,RunTimeTicks,Container,MediaSources,BackdropImageTags,DateCreated,UserData&EnableUserData=true`);
-    renderMovies(items.Items || []);
+    if (session === requestSession) renderMovies(items.Items || []);
   } catch (error) {
+    if (session !== requestSession) throw error;
     browseLibraryState = "error";
-    errorBox.textContent = "Could not load your library. Try opening this page again.";
+    document.getElementById("w-library-error-text").textContent = "Could not load your library.";
     errorBox.hidden = false;
     document.getElementById("empty").hidden = true;
     renderHero();
     throw error;
   } finally {
-    document.getElementById("w-library-loading").hidden = true;
+    if (session === requestSession) document.getElementById("w-library-loading").hidden = true;
     await roomRequest;
   }
 }
@@ -391,6 +399,7 @@ async function loadHome() {
 function paintContinue() {
   const bar = document.getElementById("continue");
   if (!bar) return;
+  renderQuickStart();
   const visible = Boolean(room) && !screens.home.hidden;
   bar.hidden = !visible;
   if (!visible) return;
