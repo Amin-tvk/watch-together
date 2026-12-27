@@ -706,7 +706,10 @@ function continueEntries() {
   for (const entry of readWatchHistory()) {
     if (entry.kind === "library" && !libraryItems.some((item) => item.Id === entry.itemId)) continue;
     if (entry.kind === "upload") {
-      const active = room && room.id === entry.roomId && room.source && room.source.uploadId === entry.uploadId;
+      const active = room && room.id === entry.roomId && (
+        (room.source && room.source.uploadId === entry.uploadId)
+        || (room.uploads || []).some((upload) => upload.uploadId === entry.uploadId)
+      );
       if (!active) continue;
     }
     entries.set(entry.key, entry);
@@ -773,22 +776,36 @@ async function resumeWatchHistory(entry) {
   }
 
   if (entry.kind === "upload") {
-    showToast("This uploaded video is no longer available.", false);
-    renderContinueWatching();
-    return;
+    if (!room || room.id !== entry.roomId || !(room.uploads || []).some((upload) => upload.uploadId === entry.uploadId)) {
+      showToast("This uploaded video is no longer available.", false);
+      renderContinueWatching();
+      return;
+    }
   }
 
   // Joining or changing a shared room would change playback for everyone there.
   // Resume in a new room when the current room has other participants.
-  if (room && (room.members || []).length > 1) {
+  // Uploaded videos are stored with their original room.
+  if (room && (room.members || []).length > 1 && entry.kind !== "upload") {
     const created = await social("/rooms", {
       method: "POST",
       body: JSON.stringify({ name: String(entry.title || "Watch together").slice(0, 40) }),
     });
+    if (room) {
+      saveWatchHistory(true);
+      stopVoice();
+      clearPlayerMedia();
+    }
     room = created.room;
   }
 
-  if (entry.kind === "library") {
+  if (entry.kind === "upload") {
+    const data = await social(`/rooms/${room.id}/source`, {
+      method: "POST",
+      body: JSON.stringify({ uploadId: entry.uploadId }),
+    });
+    await enterRoom(data.room);
+  } else if (entry.kind === "library") {
     const item = libraryItems.find((movie) => movie.Id === entry.itemId);
     if (!item) throw new Error("This video is no longer in your library.");
     await playLibraryItem(item);
@@ -808,20 +825,17 @@ async function resumeWatchHistory(entry) {
     }
   }
 
-  const roomId = room && room.id;
-  const sourceKey = JSON.stringify(room && room.source);
+  if (!room) return;
+  const roomId = room.id;
+  const sourceKey = JSON.stringify(room.source);
+  const generation = playerGeneration;
   const restore = () => {
-    if (!room || room.id !== roomId || JSON.stringify(room.source) !== sourceKey) return;
+    if (!room || room.id !== roomId || generation !== playerGeneration || JSON.stringify(room.source) !== sourceKey) return;
     const position = Math.max(0, Number(entry.position) || 0);
-    seekTo(position);
-    sendSocket({ type: "playback", paused: video.paused, position });
+    userSeek(position);
   };
-  if (video.readyState >= 1 && !switchingQuality) {
-    // Wait for the newly selected source to load.
-    video.addEventListener("loadedmetadata", restore, { once: true });
-  } else {
-    video.addEventListener("loadedmetadata", restore, { once: true });
-  }
+  if (video.readyState >= 1 && !switchingQuality) restore();
+  else onPlayerMetadata(restore);
 }
 
 function resetBrowseState() {

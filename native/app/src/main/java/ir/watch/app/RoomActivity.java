@@ -43,6 +43,7 @@ public class RoomActivity extends Activity implements WatchSocket.Listener, Surf
     private boolean prepared;
     private JSONObject remotePlayback;
     private long remoteAt;
+    private String playbackSessionId = "";
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
@@ -369,6 +370,10 @@ public class RoomActivity extends Activity implements WatchSocket.Listener, Surf
             payload.put("type", "playback");
             payload.put("paused", !player.isPlaying());
             payload.put("position", position());
+            if (room != null) {
+                payload.put("roomId", room.optString("id"));
+                if (room.has("sourceVersion")) payload.put("sourceVersion", room.optInt("sourceVersion"));
+            }
             socket.send(payload);
         } catch (Exception ignored) {
         }
@@ -376,7 +381,12 @@ public class RoomActivity extends Activity implements WatchSocket.Listener, Surf
 
     private void followRemote() {
         if (player == null || !prepared || remotePlayback == null || applyingRemote) return;
-        if (app.userId.equals(remotePlayback.optString("by"))) return;
+        String senderSession = remotePlayback.optString("sessionId", "");
+        if (!senderSession.isEmpty()) {
+            if (senderSession.equals(playbackSessionId)) return;
+        } else if (!remotePlayback.has("version") && app.userId.equals(remotePlayback.optString("by"))) {
+            return;
+        }
         double target = expectedPosition();
         applyingRemote = true;
         if (Math.abs(position() - target) > 1.5) seekTo(target);
@@ -445,17 +455,40 @@ public class RoomActivity extends Activity implements WatchSocket.Listener, Surf
     public void onMessage(JSONObject message) {
         String type = message.optString("type");
         runOnUiThread(() -> {
-            if ("room".equals(type) && message.optJSONObject("room") != null
+            if ("hello".equals(type)) {
+                playbackSessionId = message.optString("sessionId", "");
+                JSONObject next = message.optJSONObject("room");
+                if (next != null && room != null && room.optString("id").equals(next.optString("id"))) {
+                    boolean changed = room.optInt("sourceVersion", 0) != next.optInt("sourceVersion", 0)
+                        || !String.valueOf(room.optJSONObject("source")).equals(String.valueOf(next.optJSONObject("source")));
+                    if (changed) renderRoom(next);
+                    else {
+                        room = next;
+                        remotePlayback = next.optJSONObject("playback");
+                        remoteAt = System.currentTimeMillis();
+                    }
+                }
+            }
+            if ("room".equals(type) && room != null && message.optJSONObject("room") != null
                 && room.optString("id").equals(message.optJSONObject("room").optString("id"))) {
                 JSONObject next = message.optJSONObject("room");
+                if (next.optInt("sourceVersion", 0) < room.optInt("sourceVersion", 0)) return;
                 String before = String.valueOf(room.optJSONObject("source"));
                 String after = String.valueOf(next.optJSONObject("source"));
+                boolean changed = !before.equals(after)
+                    || room.optInt("sourceVersion", 0) != next.optInt("sourceVersion", 0);
                 room = next;
                 ((TextView) findViewById(R.id.roomStatus)).setText(next.optInt("memberCount") + " in " + next.optString("name"));
-                if (!before.equals(after)) renderRoom(next);
+                if (changed) renderRoom(next);
             }
-            if ("playback".equals(type) && room.optString("id").equals(message.optString("roomId"))) {
-                remotePlayback = message.optJSONObject("playback");
+            if ("playback".equals(type) && room != null && room.optString("id").equals(message.optString("roomId"))) {
+                JSONObject nextPlayback = message.optJSONObject("playback");
+                if (nextPlayback == null) return;
+                if (nextPlayback.has("sourceVersion")
+                    && nextPlayback.optInt("sourceVersion") != room.optInt("sourceVersion", 0)) return;
+                if (remotePlayback != null && nextPlayback.has("version") && remotePlayback.has("version")
+                    && nextPlayback.optInt("version") < remotePlayback.optInt("version")) return;
+                remotePlayback = nextPlayback;
                 remoteAt = System.currentTimeMillis();
             }
             if ("chat".equals(type)) addChat(message.optJSONObject("message"));

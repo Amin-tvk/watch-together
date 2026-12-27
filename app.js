@@ -58,6 +58,17 @@ let profileReturn = "home";
 let applyingRemote = false;
 let remotePlayback = null;
 let remoteReceivedAt = 0;
+let playbackSessionId = "";
+let playbackConnectionId = "";
+let playerGeneration = 0;
+let mediaLoadGeneration = 0;
+let playerListeners = [];
+let remoteApplyTimer = null;
+let pendingRemoteApply = false;
+let pendingSeek = null;
+let playbackClientSeq = 0;
+let voiceGeneration = 0;
+const departedRooms = new Set();
 let unreadChat = 0;
 let setupEmojis = [];
 let profileEmojis = [];
@@ -607,7 +618,43 @@ function destroyHls() {
   }
 }
 
+function clearPlayerListeners() {
+  for (const [name, listener] of playerListeners) video.removeEventListener(name, listener);
+  playerListeners = [];
+}
+
+function onPlayerMetadata(callback) {
+  const generation = playerGeneration;
+  const load = mediaLoadGeneration;
+  const listener = () => {
+    playerListeners = playerListeners.filter((entry) => entry[1] !== listener);
+    if (!room || generation !== playerGeneration || load !== mediaLoadGeneration) return;
+    callback();
+  };
+  playerListeners.push(["loadedmetadata", listener]);
+  video.addEventListener("loadedmetadata", listener, { once: true });
+}
+
+function beginMediaLoad() {
+  clearPlayerListeners();
+  mediaLoadGeneration += 1;
+}
+
+function suppressPlaybackEvents(delay = 300) {
+  applyingRemote = true;
+  clearTimeout(remoteApplyTimer);
+  remoteApplyTimer = setTimeout(() => {
+    remoteApplyTimer = null;
+    applyingRemote = false;
+    if (pendingRemoteApply) {
+      pendingRemoteApply = false;
+      applyRemotePlayback();
+    }
+  }, delay);
+}
+
 function playbackTime() {
+  if (pendingSeek !== null) return pendingSeek;
   return streamOffset + (video.currentTime || 0);
 }
 
@@ -803,6 +850,7 @@ function paintSubtitle() {
 async function selectSubtitle(index) {
   const track = subtitleTracks[index];
   if (!track) return;
+  const generation = playerGeneration;
   subtitlesOn = true;
   activeSubtitle = index;
   try {
@@ -811,10 +859,10 @@ async function selectSubtitle(index) {
     const response = await fetch(url);
     if (!response.ok) throw new Error("Subtitle failed");
     const cues = parseVtt(await response.text());
-    if (track.uploadUrl && subtitleTracks[index] !== track) return;
+    if (generation !== playerGeneration || !room || subtitleTracks[index] !== track || activeSubtitle !== index) return;
     subtitleCues = cues;
   } catch {
-    if (track.uploadUrl && subtitleTracks[index] !== track) return;
+    if (generation !== playerGeneration || !room || subtitleTracks[index] !== track || activeSubtitle !== index) return;
     subtitleCues = [];
     showToast("Could not load subtitles", true);
   }
@@ -842,8 +890,10 @@ function paintStatus() {
 }
 
 async function loadLibraryHeight(itemId) {
+  const generation = playerGeneration;
   try {
     const item = await api(`/Users/${session.userId}/Items/${itemId}?Fields=MediaStreams,MediaSources`);
+    if (generation !== playerGeneration || !room) return;
     const stream = (item.MediaStreams || []).find((entry) => entry.Type === "Video");
     sourceHeight = Number((stream && stream.Height) || item.Height) || 0;
     if (item.RunTimeTicks) {
@@ -864,9 +914,11 @@ async function loadLibraryHeight(itemId) {
     if (subtitleTracks.length) await selectSubtitle(preferred >= 0 ? preferred : 0);
     else clearSubtitles();
   } catch {
+    if (generation !== playerGeneration || !room) return;
     sourceHeight = 0;
     clearSubtitles();
   }
+  if (generation !== playerGeneration || !room) return;
   renderQualityChoices();
   paintStatus();
 }
@@ -894,6 +946,7 @@ function resetUploadRecovery() {
 function loadUploadedSource(next, startSeconds = 0, paused = true) {
   const source = next.source;
   const generation = uploadGeneration;
+  beginMediaLoad();
   destroyHls();
   streamOffset = 0;
   activeQuality = "original";
@@ -908,22 +961,10 @@ function loadUploadedSource(next, startSeconds = 0, paused = true) {
       target = Math.max(0, expectedPosition());
       shouldPause = Boolean(playback.paused);
     }
-    if (target) {
-      const duration = playbackDuration();
-      video.currentTime = duration ? Math.min(target, duration) : target;
-    }
-    if (!shouldPause) {
-      video.play().catch(() => {
-        document.getElementById("player-status").textContent = "Press play to stay in sync";
-      });
-    } else {
-      video.pause();
-    }
-    switchingQuality = false;
-    syncChrome();
+    restorePlayerState(target, shouldPause);
   };
   switchingQuality = true;
-  video.addEventListener("loadedmetadata", restore, { once: true });
+  onPlayerMetadata(restore);
   if (source.playback === "hls" && window.Hls && Hls.isSupported()) {
     const instance = new Hls({
       startPosition: Math.max(0, startSeconds || expectedPosition() || 0),
@@ -962,14 +1003,47 @@ function recoverUploadedPlayback(type) {
   }, 1000 * uploadRecoveryAttempts);
 }
 
+function restorePlayerState(target, paused) {
+  suppressPlaybackEvents();
+  const duration = playbackDuration();
+  const position = Math.max(0, Number(target) || 0);
+  const bounded = duration ? Math.min(position, duration) : position;
+  const transcoded = !isUploadedSource() && activeQuality !== "original" && linkPlayback !== "hls";
+  pendingSeek = null;
+  if (transcoded) {
+    const local = Math.max(0, bounded - streamOffset);
+    if (local > 0.25 && video.seekable && video.seekable.length) {
+      const end = video.seekable.end(video.seekable.length - 1);
+      if (local <= end) video.currentTime = local;
+    }
+  } else {
+    video.currentTime = bounded;
+  }
+  switchingQuality = false;
+  if (!paused) {
+    const generation = playerGeneration;
+    video.play().catch(() => {
+      if (room && generation === playerGeneration) {
+        document.getElementById("player-status").textContent = "Press play to stay in sync";
+      }
+    });
+  } else {
+    video.pause();
+  }
+  syncChrome();
+}
+
 function playCurrent(quality, startSeconds, paused) {
+  if (!room || !room.source) return;
   if (isUploadedSource()) {
     loadUploadedSource(room, startSeconds, paused);
     return;
   }
   const start = Math.max(0, startSeconds || 0);
   switchingQuality = true;
+  beginMediaLoad();
   destroyHls();
+  suppressPlaybackEvents();
   const useOffset = quality !== "original";
   streamOffset = useOffset ? start : 0;
   if (hls || linkPlayback === "hls") {
@@ -978,15 +1052,15 @@ function playCurrent(quality, startSeconds, paused) {
     switchingQuality = false;
     return;
   }
+  pendingSeek = useOffset ? start : null;
   if (currentItem) video.src = streamUrl(currentItem, quality, useOffset ? start : 0);
   else video.src = linkStreamUrl(quality, useOffset ? start : 0);
-  const restore = () => {
-    if (!useOffset && start) video.currentTime = start;
-    if (!paused) video.play().catch(() => {});
-    switchingQuality = false;
-    syncChrome();
-  };
-  video.addEventListener("loadedmetadata", restore, { once: true });
+  onPlayerMetadata(() => {
+    const playback = remotePlayback;
+    const target = playback ? expectedPosition() : start;
+    const shouldPause = playback ? Boolean(playback.paused) : paused;
+    restorePlayerState(target, shouldPause);
+  });
 }
 
 async function applyQuality(choice, keepTime) {
@@ -1064,16 +1138,27 @@ function scheduleAutoRaise() {
   }, 18000);
 }
 
-function loadRoomSource(next) {
-  const source = next && next.source;
+function clearPlayerMedia() {
+  playerGeneration += 1;
+  beginMediaLoad();
   resetUploadRecovery();
   destroyHls();
+  pendingSeek = null;
+  switchingQuality = false;
+  suppressPlaybackEvents();
+  video.pause();
+  video.removeAttribute("src");
+  video.srcObject = null;
+  video.load();
   currentItem = null;
   resetQualityState();
   document.getElementById("quality-wrap").hidden = true;
+}
+
+function loadRoomSource(next) {
+  const source = next && next.source;
+  clearPlayerMedia();
   if (!source) {
-    video.removeAttribute("src");
-    video.load();
     document.getElementById("player-title").textContent = next ? next.name : "Room";
     document.getElementById("player-status").textContent = "Waiting for a direct video link";
     return;
@@ -1103,7 +1188,9 @@ function loadRoomSource(next) {
     currentItem = { Id: source.itemId, Name: source.title };
     renderQualityChoices();
     playCurrent("original", 0, true);
+    const generation = playerGeneration;
     loadLibraryHeight(source.itemId).then(() => {
+      if (!room || generation !== playerGeneration) return;
       renderQualityChoices();
       if (qualityMode !== "auto" || activeQuality !== "original") return;
       const wanted = pickAutoQuality();
@@ -1118,15 +1205,22 @@ function loadRoomSource(next) {
   linkPlayback = source.playback === "hls" ? "hls" : "file";
   renderQualityChoices();
   const stream = linkStreamUrl("original", 0);
+  switchingQuality = true;
+  onPlayerMetadata(() => {
+    restorePlayerState(expectedPosition(), !remotePlayback || Boolean(remotePlayback.paused));
+  });
   if (linkPlayback === "hls" && window.Hls && Hls.isSupported()) {
-    hls = new Hls();
+    const instance = new Hls();
+    hls = instance;
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (hls !== instance || !room) return;
       const heights = hls.levels.map((level) => level.height || 0);
       sourceHeight = Math.max(0, ...heights);
       hls.currentLevel = -1;
       renderQualityChoices();
     });
     hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+      if (hls !== instance || !room) return;
       const level = hls.levels[data.level];
       if (level && level.height) activeQuality = level.height >= (sourceHeight || level.height) ? "original" : String(level.height);
       renderQualityChoices();
@@ -1149,39 +1243,141 @@ function expectedPosition() {
   return (remotePlayback.position || 0) + (performance.now() - remoteReceivedAt) / 1000;
 }
 
-async function applyRemotePlayback() {
-  if (!room || !remotePlayback || applyingRemote) return;
-  if (remotePlayback.by === session.userId) return;
+function isOwnPlayback(playback) {
+  if (!playback) return false;
+  if (playback.sessionId) return playback.sessionId === playbackSessionId;
+  if (typeof playback.version === "number") return false;
+  return Boolean(session && playback.by === session.userId);
+}
+
+function olderPlayback(playback) {
+  return Boolean(
+    playback && remotePlayback
+    && typeof playback.version === "number"
+    && typeof remotePlayback.version === "number"
+    && playback.version < remotePlayback.version
+  );
+}
+
+async function applyRemotePlayback(force = false) {
+  if (!room || !room.source || !remotePlayback) return;
+  if (force !== true && isOwnPlayback(remotePlayback)) return;
+  if (switchingQuality || seeking) {
+    if (force === true) pendingRemoteApply = true;
+    return;
+  }
+  if (applyingRemote && force !== true) {
+    pendingRemoteApply = true;
+    return;
+  }
+  const playback = remotePlayback;
   const target = expectedPosition();
-  applyingRemote = true;
+  const generation = playerGeneration;
+  suppressPlaybackEvents();
   try {
-    if (Math.abs(playbackTime() - target) > 1.5) seekTo(target);
-    if (remotePlayback.paused && !video.paused) video.pause();
-    if (!remotePlayback.paused && video.paused) {
+    const tolerance = playback.paused && playback.action === "seek" ? 0.15 : 1.5;
+    if (Math.abs(playbackTime() - target) > tolerance) seekTo(target);
+    if (playback.paused && !video.paused) video.pause();
+    if (!playback.paused && video.paused && !video.ended) {
       try { await video.play(); } catch { /* gesture may be required */ }
     }
   } finally {
-    setTimeout(() => { applyingRemote = false; }, 250);
+    if (room && generation === playerGeneration) suppressPlaybackEvents();
   }
 }
 
-function publishPlayback() {
-  if (!room || applyingRemote || switchingQuality || !room.source) return;
-  if (isUploadedSource() && video.readyState === 0) return;
-  sendSocket({
+function sendPlayback(position, paused, action = "playback") {
+  if (!room || !room.source) return false;
+  const safePosition = Math.max(0, Number(position) || 0);
+  const message = {
     type: "playback",
-    paused: video.paused,
-    position: playbackTime(),
-  });
+    roomId: room.id,
+    paused: Boolean(paused),
+    position: safePosition,
+    action,
+    clientSeq: ++playbackClientSeq,
+  };
+  if (typeof room.sourceVersion === "number") message.sourceVersion = room.sourceVersion;
+  const sent = sendSocket(message);
+  if (sent) {
+    rememberPlayback({
+      paused: Boolean(paused),
+      position: safePosition,
+      by: session ? session.userId : "",
+      sessionId: playbackSessionId,
+      action,
+      clientSeq: playbackClientSeq,
+      sourceVersion: room.sourceVersion,
+      version: remotePlayback ? remotePlayback.version : undefined,
+    });
+  }
+  return sent;
 }
 
-async function enterRoom(next) {
+function publishPlayback(event) {
+  if (!room || applyingRemote || switchingQuality || !room.source) return;
+  if (isUploadedSource() && video.readyState === 0) return;
+  if (event && event.type === "seeked" && explicitSeekPublished) {
+    explicitSeekPublished = false;
+    return;
+  }
+  sendPlayback(playbackTime(), video.paused, event && event.type === "seeked" ? "seek" : "playback");
+}
+
+let explicitSeekPublished = false;
+
+function userSeek(seconds) {
+  if (!room || !room.source) return;
+  const duration = playbackDuration();
+  const target = Math.max(0, duration ? Math.min(duration, Number(seconds) || 0) : Math.max(0, Number(seconds) || 0));
+  const paused = switchingQuality && remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
+  const transcoded = !isUploadedSource() && activeQuality !== "original" && linkPlayback !== "hls";
+
+  // Publish the requested position before reloading a transcoded stream.
+  sendPlayback(target, paused, "seek");
+  suppressPlaybackEvents();
+  if (transcoded) {
+    playCurrent(activeQuality, target, paused);
+  } else if (switchingQuality && video.readyState === 0) {
+    // The metadata callback restores the latest playback state.
+  } else {
+    explicitSeekPublished = Math.abs((video.currentTime || 0) - target) > 0.001;
+    seekTo(target);
+  }
+  syncChrome();
+}
+
+async function enterRoom(next, options = {}) {
+  if (!next || !session) return;
+  if (departedRooms.has(next.id)) return;
+  const sameRoom = Boolean(room && room.id === next.id);
+  if (
+    sameRoom
+    && typeof room.sourceVersion === "number"
+    && typeof next.sourceVersion === "number"
+    && next.sourceVersion < room.sourceVersion
+  ) return;
+
   const sourceKey = JSON.stringify((room && room.source) || null);
   const nextKey = JSON.stringify(next.source || null);
-  const changed = !room || room.id !== next.id || sourceKey !== nextKey;
+  const versioned = sameRoom && typeof room.sourceVersion === "number" && typeof next.sourceVersion === "number";
+  const changed = !sameRoom || (versioned ? room.sourceVersion !== next.sourceVersion : sourceKey !== nextKey);
   if (changed && room) saveWatchHistory(true);
+  if (room && !sameRoom) {
+    stopVoice();
+    clearPlayerMedia();
+  }
+
+  const stalePlayback = sameRoom && !changed && olderPlayback(next.playback);
+  const previous = remotePlayback;
   room = next;
-  rememberPlayback(next.playback);
+  if (!stalePlayback) {
+    const unchanged = sameRoom && !changed && previous && next.playback
+      && typeof previous.version === "number"
+      && previous.version === next.playback.version
+      && !options.reconnect;
+    if (!unchanged) rememberPlayback(next.playback);
+  }
   resetChatLog();
   (next.messages || []).forEach((message) => addChat(message, false));
   document.getElementById("chat").hidden = false;
@@ -1190,25 +1386,24 @@ async function enterRoom(next) {
   paintContinue();
   if (changed || screens.player.classList.contains("watching")) show("player");
   if (changed) {
+    explicitSeekPublished = false;
     loadRoomSource(next);
-    const startAt = () => {
-      const target = expectedPosition();
-      if (target) seekTo(target);
-      if (next.playback && !next.playback.paused) video.play().catch(() => {
-        document.getElementById("player-status").textContent = "Press play to stay in sync";
-      });
-    };
-    if (!next.source || next.source.kind !== "upload") {
-      video.addEventListener("loadedmetadata", startAt, { once: true });
-    }
   } else {
     document.getElementById("player-status").textContent = `${next.memberCount} in ${next.name}`;
+    if (options.reconnect) {
+      await applyRemotePlayback(true);
+    } else if (!stalePlayback && next.playback && previous
+      && typeof next.playback.version === "number"
+      && next.playback.version !== previous.version) {
+      await applyRemotePlayback();
+    }
   }
   sendSocket({ type: "watch", title: (next.source && next.source.title) || next.name });
 }
 
 async function joinRoom(roomId) {
   const data = await social(`/rooms/${roomId}/join`, { method: "POST", body: "{}" });
+  departedRooms.delete(roomId);
   await enterRoom(data.room);
 }
 
@@ -1227,26 +1422,43 @@ async function playLibraryItem(item) {
   await enterRoom(data.room);
 }
 
+function releaseCurrentRoom(notifyVoice = true) {
+  if (room) {
+    saveWatchHistory(true);
+    departedRooms.add(room.id);
+  }
+  abortLocalUpload();
+  room = null;
+  remotePlayback = null;
+  pendingRemoteApply = false;
+  explicitSeekPublished = false;
+  seeking = false;
+  renderUploadStatus(null);
+  stopVoice(notifyVoice);
+  clearPlayerMedia();
+  clearTimeout(chromeTimer);
+  closePlayerMenus();
+  chatLog.innerHTML = "";
+  document.getElementById("chat").hidden = true;
+  document.getElementById("player-title").textContent = "";
+  document.getElementById("player-status").textContent = "";
+  document.getElementById("source-link").value = "";
+  if (screens.player.classList.contains("is-fullscreen") || screens.player.classList.contains("force-landscape")) {
+    setFullscreen(false).catch(() => {});
+  }
+  syncChrome();
+}
+
 async function leaveCurrentRoom() {
   if (!room) return;
-  saveWatchHistory(true);
-  abortLocalUpload();
-  resetUploadRecovery();
   const roomId = room.id;
-  room = null;
-  renderUploadStatus(null);
-  remotePlayback = null;
-  stopVoice();
-  destroyHls();
-  video.pause();
-  video.removeAttribute("src");
-  currentItem = null;
-  chatLog.innerHTML = "";
+  releaseCurrentRoom();
   try {
     await social(`/rooms/${roomId}/leave`, { method: "POST", body: "{}" });
   } catch {
     // The room may already be gone.
   }
+  if (room) return;
   sendSocket({ type: "watch", title: "" });
   show("home");
   await loadHome();
@@ -1538,15 +1750,25 @@ function syncChrome() {
 function connectSocket() {
   if (socket) socket.close();
   const protocol = location.protocol === "https:" ? "wss" : "ws";
-  socket = new WebSocket(`${protocol}://${location.host}/ws?token=${encodeURIComponent(session.token)}`);
-  socket.addEventListener("message", async (event) => {
+  const resume = playbackSessionId ? `&session=${encodeURIComponent(playbackSessionId)}` : "";
+  const connection = new WebSocket(`${protocol}://${location.host}/ws?token=${encodeURIComponent(session.token)}${resume}`);
+  socket = connection;
+  connection.addEventListener("message", async (event) => {
+    if (socket !== connection) return;
     const data = JSON.parse(event.data);
     if (data.type === "hello") {
+      playbackSessionId = data.sessionId || "";
+      playbackConnectionId = data.connectionId || "";
       browseRoomsLoaded = true;
       renderPeople(data.people || []);
       renderRooms(data.rooms || []);
       if (data.friends) renderFriends(data.friends);
-      if (data.room) await enterRoom(data.room);
+      if (data.room) {
+        await enterRoom(data.room, { reconnect: true });
+      } else if (room) {
+        releaseCurrentRoom(false);
+        show("home");
+      }
     }
     if (data.type === "presence" || data.type === "voice") {
       renderPeople(data.people || []);
@@ -1563,17 +1785,34 @@ function connectSocket() {
       room.upload = data.upload;
       renderUploadStatus(data.upload);
     }
-    if (data.type === "room-closed" && room && data.roomId === room.id) {
-      abortLocalUpload();
-      resetUploadRecovery();
-      room = null;
-      renderUploadStatus(null);
-      showToast("This room was closed", false);
-      show("home");
+    if (data.type === "room-closed") {
+      if (data.roomId) departedRooms.add(data.roomId);
+      if (room && data.roomId === room.id) {
+        releaseCurrentRoom();
+        showToast("This room was closed", false);
+        show("home");
+      }
     }
     if (data.type === "playback" && room && data.roomId === room.id) {
-      rememberPlayback(data.playback);
-      await applyRemotePlayback();
+      const playback = data.playback;
+      if (!playback) return;
+      if (typeof playback.sourceVersion === "number" && typeof room.sourceVersion === "number"
+          && playback.sourceVersion !== room.sourceVersion) return;
+      if (olderPlayback(playback)) return;
+      if (isOwnPlayback(playback) && typeof playback.clientSeq === "number"
+          && playback.clientSeq < playbackClientSeq) {
+        // A newer local action is still waiting for the server.
+        remotePlayback = { ...remotePlayback, version: playback.version };
+        return;
+      }
+      rememberPlayback(playback);
+      if (isOwnPlayback(playback)) {
+        const mismatch = Boolean(playback.paused) !== Boolean(video.paused)
+          || Math.abs(playbackTime() - expectedPosition()) > 1.5;
+        if (mismatch && !switchingQuality && !seeking) await applyRemotePlayback(true);
+      } else {
+        await applyRemotePlayback();
+      }
     }
     if (data.type === "chat") addChat(data.message, true);
     if (data.type === "signal") await onSignal(data.from, data.data);
@@ -1582,7 +1821,8 @@ function connectSocket() {
     }
     if (data.type === "voice" && !data.joined) closePeer(data.userId);
   });
-  socket.addEventListener("close", () => {
+  connection.addEventListener("close", () => {
+    if (socket !== connection) return;
     if (!session || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -1605,7 +1845,14 @@ async function startVoice() {
     showToast("Join a room before starting voice", true);
     return;
   }
-  voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  const generation = ++voiceGeneration;
+  const roomId = room.id;
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  if (generation !== voiceGeneration || !room || room.id !== roomId) {
+    stream.getTracks().forEach((track) => track.stop());
+    return;
+  }
+  voiceStream = stream;
   voiceMuted = false;
   document.getElementById("voice-box").hidden = false;
   document.getElementById("voice-status").textContent = "Voice connected";
@@ -1615,15 +1862,21 @@ async function startVoice() {
   sendSocket({ type: "voice", joined: true });
 }
 
-function stopVoice() {
+function stopVoice(notify = true) {
+  voiceGeneration += 1;
   if (voiceStream) voiceStream.getTracks().forEach((track) => track.stop());
   voiceStream = null;
   [...peers.keys()].forEach(closePeer);
+  const remoteAudio = document.getElementById("remote-audio");
+  if (remoteAudio) {
+    remoteAudio.pause();
+    remoteAudio.srcObject = null;
+  }
   document.getElementById("voice-box").hidden = true;
   document.getElementById("voice-toggle").textContent = "Voice";
   document.getElementById("fs-voice").classList.remove("active");
   document.getElementById("fs-voice").setAttribute("aria-label", "Voice");
-  sendSocket({ type: "voice", joined: false });
+  if (notify !== false) sendSocket({ type: "voice", joined: false });
 }
 
 function peerConnection(userId) {
@@ -1689,15 +1942,10 @@ function fileToJpeg(file) {
 }
 
 function logout(showLogin = true) {
-  saveWatchHistory(true);
-  abortLocalUpload();
-  resetUploadRecovery();
-  if (screens.player.classList.contains("is-fullscreen")) setFullscreen(false);
+  releaseCurrentRoom(false);
   stopPolling();
-  stopVoice();
-  destroyHls();
-  video.pause();
-  video.removeAttribute("src");
+  playbackSessionId = "";
+  playbackConnectionId = "";
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = null;
   saveSession(null);
@@ -2124,7 +2372,12 @@ document.getElementById("upload-cancel").addEventListener("click", async () => {
 });
 
 video.addEventListener("error", () => {
+  if (!room || !room.source) return;
   if (isUploadedSource() && video.getAttribute("src")) recoverUploadedPlayback("media");
+  else if (!isUploadedSource() && video.error) {
+    switchingQuality = false;
+    pendingSeek = null;
+  }
 });
 video.addEventListener("playing", () => {
   if (isUploadedSource()) uploadRecoveryAttempts = 0;
@@ -2280,8 +2533,25 @@ document.getElementById("fullscreen").addEventListener("click", () => {
 });
 
 async function togglePlay() {
-  if (video.paused) await video.play().catch(() => {});
-  else video.pause();
+  if (!room || !room.source) return;
+  if (switchingQuality) {
+    const paused = remotePlayback ? !remotePlayback.paused : false;
+    sendPlayback(expectedPosition(), paused);
+    revealChrome();
+    return;
+  }
+  const generation = playerGeneration;
+  const shouldPlay = video.paused;
+  try {
+    if (shouldPlay) await video.play();
+    else video.pause();
+  } catch {
+    revealChrome();
+    return;
+  }
+  if (!room || generation !== playerGeneration) return;
+  // Publish user controls even if a remote update recently suppressed media events.
+  if (applyingRemote) sendPlayback(playbackTime(), video.paused);
   revealChrome();
 }
 
@@ -2295,10 +2565,9 @@ function flashSkip(direction) {
 }
 
 function skipBy(seconds) {
-  seekTo(playbackTime() + seconds);
+  userSeek(playbackTime() + seconds);
   flashSkip(seconds < 0 ? "back" : "forward");
   revealChrome();
-  publishPlayback();
 }
 
 document.getElementById("play-toggle").addEventListener("click", togglePlay);
@@ -2334,11 +2603,15 @@ document.getElementById("seek").addEventListener("input", (event) => {
   revealChrome();
 });
 
+document.getElementById("seek").addEventListener("input", () => {
+  suppressPlaybackEvents();
+});
+
 document.getElementById("seek").addEventListener("change", (event) => {
   seeking = false;
   const duration = playbackDuration();
-  if (duration && activeQuality !== "original") seekTo((Number(event.target.value) / 1000) * duration);
-  publishPlayback();
+  if (duration) userSeek((Number(event.target.value) / 1000) * duration);
+  else publishPlayback();
 });
 
 document.getElementById("video").addEventListener("click", revealChrome);

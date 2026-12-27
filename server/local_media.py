@@ -643,24 +643,41 @@ class LocalMedia:
         for room in list(self.s.rooms.values()):
             source = room.get("source") or {}
             if source.get("kind") == "upload" and source.get("uploadId") == item["id"]:
-                room["source"] = None
-                room["playback"] = {
-                    "paused": True, "position": 0, "at": time.time(),
-                    "by": room["hostId"],
-                }
+                self.s.set_room_source(room, None, room["hostId"])
                 changed.append(room)
         for room in changed:
             await self.s.broadcast_room(room, {"type": "room", "room": self.s.room_state(room)})
         if changed:
             await self.s.publish_rooms()
 
+    def room_assets(self, room):
+        return [
+            self.public(item)
+            for item in self.items.values()
+            if item["room"] == room["id"] and not item.get("retired")
+            and item.get("published") and item.get("source")
+            and item["state"] == "ready"
+        ]
+
+    def asset_source(self, room, upload_id):
+        item = self.items.get(upload_id)
+        if (
+            not item or item["room"] != room["id"] or item.get("retired")
+            or not item.get("published") or item["state"] != "ready"
+            or not item.get("source")
+        ):
+            return None
+        return dict(item["source"])
+
     def source_changed(self, room, new_source):
-        """Retire uploads replaced by an explicit room source change."""
+        """Keep published uploads available for later selection in the same room."""
         self.terminal_status.pop(room["id"], None)
         for item in list(self.items.values()):
             if item["room"] != room["id"] or item.get("retired"):
                 continue
             if new_source and new_source.get("kind") == "upload" and new_source.get("uploadId") == item["id"]:
+                continue
+            if item.get("published") and item["state"] == "ready":
                 continue
             self.retire(item)
 
@@ -803,6 +820,9 @@ class LocalMedia:
                         })
                 item["subtitles"] = subtitles
                 if not item.get("published"):
+                    if self.s.rooms.get(item["room"]) is not room or item["owner"] not in room["members"]:
+                        self.retire(item, cancel=True)
+                        continue
                     item["published"] = True
                     source = {
                         "kind": "upload",
@@ -814,14 +834,13 @@ class LocalMedia:
                         "height": int(status.get("height") or 0),
                         "subtitles": subtitles,
                     }
-                    old = room.get("source") or {}
-                    room["source"] = source
-                    room["playback"] = {
-                        "paused": True, "position": 0, "at": time.time(),
-                        "by": item["owner"],
-                    }
+                    item["source"] = dict(source)
+                    self.s.set_room_source(room, source, item["owner"])
+                    room["_sourceRequest"] = room.get("_sourceRequest", 0) + 1
                     for other in list(self.items.values()):
                         if other is not item and other["room"] == room["id"] and not other.get("retired"):
+                            if other.get("published") and other["state"] == "ready":
+                                continue
                             self.retire(other)
                     for member in room["members"]:
                         self.s.set_client_room(member, room["id"], source["title"])

@@ -5,9 +5,11 @@ import asyncio
 import base64
 import hashlib
 import ipaddress
+import math
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import sys
@@ -53,6 +55,7 @@ FRIENDS_PATH = DATA / "friends.json"
 clients = {}
 rooms = {}
 pending_leaves = {}
+playback_sessions = {}
 lock = asyncio.Lock()
 uploads = None
 
@@ -393,6 +396,35 @@ def room_summary(room):
     }
 
 
+def current_playback(room):
+    playback = dict(room["playback"])
+    now = time.time()
+    if not playback.get("paused"):
+        elapsed = max(0.0, now - float(playback.get("at") or now))
+        position = float(playback.get("position") or 0) + elapsed
+        source = room.get("source") or {}
+        duration = source.get("duration") if source.get("kind") == "upload" else None
+        if duration and duration > 0:
+            position = min(position, float(duration))
+        playback["position"] = position
+    playback["at"] = now
+    playback["sourceVersion"] = room.get("sourceVersion", 0)
+    playback["version"] = room.get("playbackVersion", 0)
+    return playback
+
+
+def set_room_source(room, source, user_id):
+    room["source"] = source
+    room["sourceVersion"] = room.get("sourceVersion", 0) + 1
+    room["playbackVersion"] = room.get("playbackVersion", 0) + 1
+    room["playback"] = {"paused": True, "position": 0, "at": time.time(), "by": user_id}
+
+
+def change_membership_version(room, user_id):
+    versions = room.setdefault("_membershipVersions", {})
+    versions[user_id] = versions.get(user_id, 0) + 1
+
+
 def room_state(room):
     members = []
     for user_id in room["members"]:
@@ -402,13 +434,15 @@ def room_state(room):
         **room_summary(room),
         "members": members,
         "source": room.get("source"),
-        "playback": room["playback"],
+        "sourceVersion": room.get("sourceVersion", 0),
+        "playback": current_playback(room),
         "messages": room["messages"][-40:],
     }
     if uploads is not None:
         upload = uploads.room_status(room)
         if upload:
             state["upload"] = upload
+        state["uploads"] = uploads.room_assets(room)
     return state
 
 
@@ -508,6 +542,7 @@ def leave_room(user_id, room_id=None):
     if not room or user_id not in room["members"]:
         return None
     room["members"] = [member for member in room["members"] if member != user_id]
+    change_membership_version(room, user_id)
     set_client_room(user_id, "", "")
     for client in clients.values():
         if client["user"]["id"] == user_id:
@@ -771,10 +806,7 @@ async def handle_api(method, path, headers, body):
             except Exception:
                 return json_response(400, {"error": "Could not open that video link."})
         current = user_room(user["id"])
-        if current:
-            left = leave_room(user["id"], current["id"])
-            if left:
-                await broadcast_room(left, {"type": "room", "room": room_state(left)})
+        left = leave_room(user["id"], current["id"]) if current else None
         room_id = f"{time.time_ns():x}"
         room = {
             "id": room_id,
@@ -782,11 +814,15 @@ async def handle_api(method, path, headers, body):
             "hostId": user["id"],
             "members": [user["id"]],
             "source": source,
+            "sourceVersion": 1 if source else 0,
+            "playbackVersion": 0,
             "playback": {"paused": True, "position": 0, "at": time.time(), "by": user["id"]},
             "messages": [],
         }
         rooms[room_id] = room
         set_client_room(user["id"], room_id, (source or {}).get("title") or name)
+        if left:
+            await broadcast_room(left, {"type": "room", "room": room_state(left)})
         await publish_rooms()
         return json_response(201, {"room": room_state(room)})
 
@@ -799,14 +835,16 @@ async def handle_api(method, path, headers, body):
         if action == "join":
             cancel_leave(user["id"])
             current = user_room(user["id"])
+            left = None
             if current and current["id"] != room["id"]:
                 left = leave_room(user["id"], current["id"])
-                if left:
-                    await broadcast_room(left, {"type": "room", "room": room_state(left)})
             if user["id"] not in room["members"]:
                 room["members"].append(user["id"])
+                change_membership_version(room, user["id"])
             title = (room.get("source") or {}).get("title") or room["name"]
             set_client_room(user["id"], room["id"], title)
+            if left:
+                await broadcast_room(left, {"type": "room", "room": room_state(left)})
             await broadcast_room(room, {"type": "room", "room": room_state(room)})
             await publish_rooms()
             return json_response(200, {"room": room_state(room)})
@@ -834,9 +872,24 @@ async def handle_api(method, path, headers, body):
             data = json.loads(body.decode("utf-8") or "{}")
         except json.JSONDecodeError:
             return json_response(400, {"error": "Invalid request"})
+        if not isinstance(data, dict):
+            return json_response(400, {"error": "Invalid request"})
         link = str(data.get("url") or "").strip()
         item_id = str(data.get("itemId") or "").strip()
         title = str(data.get("title") or "").strip()[:80]
+        upload_id = str(data.get("uploadId") or "").strip()
+        membership = room.get("_membershipVersions", {}).get(user["id"], 0)
+
+        if not link and not (item_id and title) and not upload_id:
+            return json_response(400, {"error": "Paste a direct video link."})
+
+        if not link and not (item_id and title) and upload_id:
+            source = uploads.asset_source(room, upload_id) if uploads is not None else None
+            if source is None:
+                return json_response(404, {"error": "That uploaded video is no longer available."})
+
+        request_seq = room.get("_sourceRequest", 0) + 1
+        room["_sourceRequest"] = request_seq
         if link:
             try:
                 source = await asyncio.to_thread(probe_link, link)
@@ -846,12 +899,22 @@ async def handle_api(method, path, headers, body):
                 return json_response(400, {"error": "Could not open that video link."})
         elif item_id and title:
             source = {"kind": "library", "itemId": item_id, "title": title, "playback": "file"}
-        else:
-            return json_response(400, {"error": "Paste a direct video link."})
+
+        if rooms.get(room["id"]) is not room:
+            return json_response(404, {"error": "That room is gone"})
+        if (
+            user["id"] not in room["members"]
+            or room.get("_membershipVersions", {}).get(user["id"], 0) != membership
+        ):
+            return json_response(403, {"error": "Join the room first"})
+        if room.get("_sourceRequest", 0) != request_seq:
+            return json_response(409, {
+                "error": "Another video was selected while this link was loading.",
+                "room": room_state(room),
+            })
         if uploads is not None:
             uploads.source_changed(room, source)
-        room["source"] = source
-        room["playback"] = {"paused": True, "position": 0, "at": time.time(), "by": user["id"]}
+        set_room_source(room, source, user["id"])
         for member in room["members"]:
             set_client_room(member, room["id"], source["title"])
         await broadcast_room(room, {"type": "room", "room": room_state(room)})
@@ -1163,17 +1226,32 @@ async def handle_ws(reader, writer, headers, query):
     await writer.drain()
 
     cancel_leave(user["id"])
-    client_id = f"{user['id']}-{time.time_ns()}"
+    client_id = secrets.token_hex(16)
+    requested_session = query_value(query, "session")
+    session_id = secrets.token_hex(16)
+    previous = playback_sessions.get(requested_session) if requested_session else None
+    if previous and previous["userId"] == user["id"]:
+        active = clients.get(previous["connectionId"])
+        if active is None:
+            session_id = requested_session
     current = user_room(user["id"])
     clients[client_id] = {
         "writer": writer,
         "user": user,
+        "sessionId": session_id,
         "watching": "",
         "voice": False,
         "roomId": current["id"] if current else "",
     }
+    playback_sessions[session_id] = {
+        "userId": user["id"],
+        "connectionId": client_id,
+        "updated": time.monotonic(),
+    }
     await ws_send(writer, json.dumps({
         "type": "hello",
+        "sessionId": session_id,
+        "connectionId": client_id,
         "you": profile,
         "people": presence_list(),
         "rooms": room_list(),
@@ -1223,20 +1301,37 @@ async def handle_ws(reader, writer, headers, query):
             elif kind == "playback":
                 if not room:
                     continue
+                if "roomId" in data and data.get("roomId") != room["id"]:
+                    continue
+                if "sourceVersion" in data and data.get("sourceVersion") != room.get("sourceVersion", 0):
+                    continue
                 try:
-                    position = max(0, float(data.get("position") or 0))
+                    position = float(data.get("position") or 0)
                 except (TypeError, ValueError):
                     continue
+                if not math.isfinite(position):
+                    continue
+                position = max(0, position)
+                room["playbackVersion"] = room.get("playbackVersion", 0) + 1
                 room["playback"] = {
                     "paused": bool(data.get("paused")),
                     "position": position,
                     "at": time.time(),
                     "by": user["id"],
+                    "sessionId": session_id,
+                    "connectionId": client_id,
+                    "action": "seek" if data.get("action") == "seek" else "playback",
+                    "clientSeq": data.get("clientSeq") if isinstance(data.get("clientSeq"), int) else None,
                 }
                 await broadcast_room(room, {
                     "type": "playback",
                     "roomId": room["id"],
-                    "playback": room["playback"],
+                    "sourceVersion": room.get("sourceVersion", 0),
+                    "playback": {
+                        **room["playback"],
+                        "sourceVersion": room.get("sourceVersion", 0),
+                        "version": room["playbackVersion"],
+                    },
                 })
             elif kind == "voice":
                 clients[client_id]["voice"] = bool(data.get("joined"))
@@ -1260,6 +1355,13 @@ async def handle_ws(reader, writer, headers, query):
         pass
     finally:
         clients.pop(client_id, None)
+        now = time.monotonic()
+        saved_session = playback_sessions.get(session_id)
+        if saved_session and saved_session["connectionId"] == client_id:
+            saved_session["updated"] = now
+        for saved_id, saved in list(playback_sessions.items()):
+            if saved["connectionId"] not in clients and now - saved["updated"] > 300:
+                playback_sessions.pop(saved_id, None)
         if not any(client["user"]["id"] == user["id"] for client in clients.values()):
             pending_leaves[user["id"]] = asyncio.create_task(delayed_leave(user["id"]))
         await broadcast({"type": "presence", "people": presence_list()})
