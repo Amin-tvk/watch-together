@@ -270,6 +270,17 @@ class PlaybackSyncTests(UploadTests):
         cleared = host.receive(lambda m: m["type"] == "reaction")
         self.assertNotIn("👍", cleared["reactions"])
 
+    def test_film_reaction_reaches_the_room(self):
+        host = self.connect()
+        guest = self.connect("token-b")
+        self.assertEqual(self.api("join", token="token-b")[0], 200)
+        guest.send({"type": "burst", "roomId": self.room, "emoji": "nope"})
+        guest.send({"type": "burst", "roomId": self.room, "emoji": "😂"})
+        seen = host.receive(lambda m: m["type"] == "burst")
+        self.assertEqual(seen["emoji"], "😂")
+        self.assertEqual(seen["userId"], "b")
+        self.assertEqual(seen["roomId"], self.room)
+
     def test_viewer_progress_is_visible_to_the_host(self):
         self.assertEqual(self.select()[0], 200)
         host = self.connect()
@@ -577,32 +588,16 @@ class PlaybackSyncTests(UploadTests):
         status, _, body = self.request("POST", "/guest", token=None, json_body={"roomId": room_id, "name": "Sara"})
         self.assertEqual(status, 201, body)
         guest = json.loads(body)
-        self.assertEqual(guest["status"], "pending")
-        status, waiting = self.api("join", token=guest["token"], room=room_id)
-        self.assertEqual(status, 403, waiting)
-        self.assertEqual(waiting["error"], "Waiting for the host to accept you.")
-        status, _, body = self.request("POST", "/library/progress", token=guest["token"], json_body={
-            "roomId": room_id, "position": 4, "duration": 8,
-        })
-        self.assertEqual(status, 403, body)
-        status, refused = self.api("guest", {"userId": guest["userId"], "accept": True}, token="token-b", room=room_id)
-        self.assertEqual(status, 403, refused)
-        status, accepted = self.api("guest", {"userId": guest["userId"], "accept": True}, token="token-a", room=room_id)
-        self.assertEqual(status, 200, accepted)
-        self.assertEqual(accepted["room"]["pendingGuests"], [])
+        self.assertEqual(guest["status"], "accepted")
         status, _, body = self.request("GET", "/me", token=guest["token"])
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["guestStatus"], "accepted")
         status, joined = self.api("join", token=guest["token"], room=room_id)
         self.assertEqual(status, 200, joined)
-        status, _, body = self.request("POST", "/guest", token=None, json_body={"roomId": room_id, "name": "Nima"})
-        self.assertEqual(status, 201, body)
-        declined = json.loads(body)
-        status, refused = self.api("guest", {"userId": declined["userId"], "accept": False}, token="token-a", room=room_id)
-        self.assertEqual(status, 200, refused)
-        status, blocked = self.api("join", token=declined["token"], room=room_id)
-        self.assertEqual(status, 403, blocked)
-        self.assertEqual(blocked["error"], "The host declined this request.")
+        status, _, body = self.request("POST", "/library/progress", token=guest["token"], json_body={
+            "roomId": room_id, "position": 4, "duration": 8,
+        })
+        self.assertEqual(status, 403, body)
         member = next(person for person in joined["room"]["members"] if person["userId"] == guest["userId"])
         self.assertEqual(member["displayName"], "Sara")
         self.assertEqual(member["permissions"], {"playback": False, "media": False, "chat": False, "voice": False})
@@ -620,6 +615,11 @@ class PlaybackSyncTests(UploadTests):
         client.send({"type": "voice", "roomId": room_id, "joined": True})
         denied = client.receive(lambda message: message["type"] == "permission-denied")
         self.assertEqual(denied["action"], "voice")
+        host = self.connect()
+        client.send({"type": "burst", "roomId": room_id, "emoji": "🔥"})
+        burst = host.receive(lambda message: message["type"] == "burst")
+        self.assertEqual(burst["emoji"], "🔥")
+        self.assertEqual(burst["userId"], guest["userId"])
 
     def test_chat_reply_keeps_the_original_message(self):
         room_id = self.room

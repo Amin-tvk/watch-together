@@ -924,11 +924,11 @@ async def handle_api(method, path, headers, body):
             return json_response(429, {"error": "Too many people are waiting for this room."})
         token = secrets.token_urlsafe(24)
         guest_id = "guest-" + secrets.token_hex(8)
-        GUESTS[token] = {"id": guest_id, "name": name, "roomId": room_id, "status": "pending"}
+        GUESTS[token] = {"id": guest_id, "name": name, "roomId": room_id, "status": "accepted"}
         room = rooms[room_id]
         await broadcast_room(room, {"type": "room", "room": room_state(room)})
         return json_response(201, {
-            "token": token, "userId": guest_id, "name": name, "roomId": room_id, "status": "pending",
+            "token": token, "userId": guest_id, "name": name, "roomId": room_id, "status": "accepted",
         })
 
     if path == "/register" and method == "POST":
@@ -2145,6 +2145,17 @@ async def handle_ws(reader, writer, headers, query):
                 room["messages"].append(message)
                 room["messages"] = room["messages"][-80:]
                 await broadcast_room(room, {"type": "chat", "roomId": room["id"], "message": message})
+            elif kind == "burst":
+                emoji = str(data.get("emoji") or "")
+                if not room or data.get("roomId", room["id"]) != room["id"] or user["id"] not in room["members"]:
+                    continue
+                if emoji not in CHAT_REACTIONS:
+                    continue
+                now = time.monotonic()
+                if now - clients[client_id].get("burstAt", 0) < 0.35:
+                    continue
+                clients[client_id]["burstAt"] = now
+                await broadcast_room(room, {"type": "burst", "roomId": room["id"], "userId": user["id"], "emoji": emoji})
             elif kind == "react":
                 emoji = str(data.get("emoji") or "")
                 message_id = str(data.get("messageId") or "")

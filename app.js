@@ -161,7 +161,7 @@ function show(name) {
   screens.player.classList.toggle("watching", name === "player");
   document.body.classList.toggle("watching-now", name === "player");
   if (name !== screenName) {
-    history.pushState({ screen: name }, "");
+    history.pushState({ screen: name }, "", location.pathname + location.search + location.hash);
     screenName = name;
   }
   paintContinue();
@@ -225,7 +225,7 @@ window.WatchNav = { back: handleBack };
 window.addEventListener("popstate", () => {
   if (handleBack()) return;
   if (screenName === "home" || screenName === "login" || screenName === "setup") {
-    history.pushState({ screen: screenName }, "");
+    history.pushState({ screen: screenName }, "", location.pathname + location.search + location.hash);
   }
 });
 
@@ -453,7 +453,7 @@ function showGuestGate(roomId) {
   document.getElementById("guest-form").hidden = false;
   document.getElementById("guest-wait").hidden = true;
   document.querySelector("#login h1").textContent = "Watch as guest";
-  document.getElementById("auth-lead").textContent = "Enter a name and ask to join. The host has to accept you before you can watch.";
+  document.getElementById("auth-lead").textContent = "Enter your name to watch.";
   document.getElementById("guest-form").dataset.roomId = roomId;
 }
 
@@ -2066,6 +2066,8 @@ function releaseCurrentRoom(notifyVoice = true) {
   closePlayerMenus();
   chatLog.innerHTML = "";
   document.getElementById("chat-float").replaceChildren();
+  document.getElementById("film-reacts").replaceChildren();
+  syncFilmReactBar();
   document.getElementById("chat-text").value = "";
   clearReply();
   document.getElementById("chat").hidden = true;
@@ -2300,6 +2302,76 @@ function paintReactions(box, message) {
   box.hidden = !box.children.length;
 }
 
+let lastFilmReact = 0;
+
+function filmReactAllowed() {
+  return Boolean(room && session && room.source && !playerDismissed);
+}
+
+function closeFilmReactMenu() {
+  const menu = document.getElementById("film-react-menu");
+  const toggle = document.getElementById("film-react-toggle");
+  if (menu) {
+    menu.hidden = false;
+    menu.classList.remove("is-open");
+    menu.setAttribute("aria-hidden", "true");
+  }
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+}
+
+function placeFilmReacts() {
+  const video = document.getElementById("video");
+  const shell = video && video.parentElement;
+  const layer = document.getElementById("film-reacts");
+  const bar = document.getElementById("film-react-bar");
+  if (!shell || !layer || !bar || !video.videoWidth || !video.videoHeight) return;
+  const box = shell.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight);
+  const shownW = video.videoWidth * scale;
+  const shownH = video.videoHeight * scale;
+  const side = Math.max(3, (box.width - shownW) / 2 + 4);
+  const mid = (box.height - shownH) / 2 + shownH / 2;
+  const chatOpen = document.getElementById("player").classList.contains("chat-open");
+  bar.style.bottom = "auto";
+  layer.style.bottom = "auto";
+  bar.style.top = `${mid}px`;
+  layer.style.top = `${mid}px`;
+  bar.style.left = chatOpen ? `${side}px` : "auto";
+  bar.style.right = chatOpen ? "auto" : `${side}px`;
+  layer.style.left = chatOpen ? `${side + 28}px` : "auto";
+  layer.style.right = chatOpen ? "auto" : `${side + 28}px`;
+}
+
+function syncFilmReactBar() {
+  const bar = document.getElementById("film-react-bar");
+  if (!bar) return;
+  bar.hidden = !filmReactAllowed();
+  if (bar.hidden) closeFilmReactMenu();
+  else placeFilmReacts();
+}
+
+function sendFilmReact(emoji) {
+  if (!filmReactAllowed() || !CHAT_EMOJIS.includes(emoji)) return;
+  const now = Date.now();
+  if (now - lastFilmReact < 400) return;
+  lastFilmReact = now;
+  sendSocket({ type: "burst", roomId: room.id, emoji });
+  closeFilmReactMenu();
+}
+
+function showFilmReact(emoji) {
+  if (!CHAT_EMOJIS.includes(emoji) || screens.player.hidden) return;
+  const layer = document.getElementById("film-reacts");
+  if (!layer) return;
+  const item = document.createElement("span");
+  item.className = "film-react";
+  item.textContent = emoji;
+  layer.appendChild(item);
+  while (layer.children.length > 3) layer.firstElementChild.remove();
+  setTimeout(() => item.remove(), 1600);
+}
+
 function applyReaction(messageId, reactions) {
   for (const row of chatLog.querySelectorAll(".chat-item")) {
     if (!row.chatMessage || String(row.chatMessage.id) !== String(messageId)) continue;
@@ -2348,6 +2420,7 @@ function setChatOpen(open) {
     if (screens.player.classList.contains("is-fullscreen")) revealChrome();
   }
   if (window.WatchRoomUI) WatchRoomUI.chatChanged(open);
+  placeFilmReacts();
 }
 
 let nativeFullscreen = false;
@@ -2423,6 +2496,7 @@ async function setFullscreen(on) {
     if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
     else if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen();
   }
+  placeFilmReacts();
 }
 
 function isPhone() {
@@ -2511,6 +2585,7 @@ function paintVolume() {
 }
 
 function syncPlaybackAccess() {
+  syncFilmReactBar();
   const playing = !video.paused && !video.ended;
   // A viewer may still need a local gesture to follow an already playing room.
   const locked = !canInRoom("playback") && !localBehind && (playing || !remotePlayback || remotePlayback.paused);
@@ -2701,6 +2776,7 @@ function connectSocket() {
     }
     if (data.type === "chat" && room && (!data.roomId || data.roomId === room.id)) addChat(data.message, true);
     if (data.type === "reaction" && room && data.roomId === room.id) applyReaction(data.messageId, data.reactions || {});
+    if (data.type === "burst" && room && data.roomId === room.id) showFilmReact(data.emoji);
     if (data.type === "permission-denied" && room && data.roomId === room.id) {
       if (data.action === "voice") stopVoice(false);
       if (data.action === "playback") await applyRemotePlayback(true);
@@ -2855,7 +2931,11 @@ function logout(showLogin = true) {
   room = null;
   resetBrowseState();
   if (window.WatchLibrary) WatchLibrary.reset();
-  if (showLogin) show("login");
+  if (showLogin) {
+    const shared = sharedRoomId();
+    if (shared) showGuestGate(shared);
+    else show("login");
+  }
 }
 
 document.getElementById("tab-login").addEventListener("click", () => {
@@ -3736,8 +3816,26 @@ document.getElementById("skip-back").addEventListener("click", () => skipBy(-10)
 document.getElementById("skip-forward").addEventListener("click", () => skipBy(10));
 
 let lastTap = 0;
+document.getElementById("film-react-toggle").addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (!filmReactAllowed()) return;
+  const menu = document.getElementById("film-react-menu");
+  const open = !menu.classList.contains("is-open");
+  menu.hidden = false;
+  menu.classList.toggle("is-open", open);
+  menu.setAttribute("aria-hidden", open ? "false" : "true");
+  event.currentTarget.setAttribute("aria-expanded", open ? "true" : "false");
+});
+document.getElementById("film-react-menu").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-film-react]");
+  if (!button) return;
+  event.stopPropagation();
+  sendFilmReact(button.dataset.filmReact);
+});
+
 document.querySelector(".video-shell").addEventListener("click", (event) => {
   if (event.target.closest("button, input")) return;
+  closeFilmReactMenu();
   closePlayerMenus();
   const now = Date.now();
   if (desktopPointer()) {
@@ -3861,6 +3959,7 @@ video.addEventListener("loadedmetadata", () => {
     knownDuration = video.duration;
   }
   renderQualityChoices();
+  placeFilmReacts();
   if (qualityMode === "auto" && linkPlayback !== "hls" && activeQuality === "original" && !switchingQuality) {
     const wanted = pickAutoQuality();
     if (wanted !== activeQuality) {
@@ -3887,11 +3986,15 @@ document.addEventListener("webkitfullscreenchange", onFullscreenChange);
 
 window.addEventListener("resize", () => {
   syncLandscapeFallback();
+  placeFilmReacts();
   if (!screens.player.classList.contains("watching") && !screens.home.hidden) show("home");
 });
 
 if (window.visualViewport) {
-  window.visualViewport.addEventListener("resize", syncLandscapeFallback);
+  window.visualViewport.addEventListener("resize", () => {
+    syncLandscapeFallback();
+    placeFilmReacts();
+  });
   window.visualViewport.addEventListener("scroll", syncLandscapeFallback);
 }
 
@@ -3947,6 +4050,27 @@ document.getElementById("guest-form").addEventListener("submit", async (event) =
     errorBox.hidden = false;
   }
 });
+
+function watchAppIntent() {
+  const fallback = location.href;
+  return "intent://" + location.host + location.pathname + location.search
+    + "#Intent;scheme=https;package=ir.watch.app;S.browser_fallback_url="
+    + encodeURIComponent(fallback) + ";end";
+}
+
+function offerWatchApp() {
+  if (window.WatchApp || !/Android/i.test(navigator.userAgent)) return;
+  const link = document.getElementById("open-app");
+  if (link) {
+    link.hidden = false;
+    link.href = watchAppIntent();
+  }
+  if (sessionStorage.getItem("watch-web") === "1") return;
+  sessionStorage.setItem("watch-web", "1");
+  location.href = watchAppIntent();
+}
+
+offerWatchApp();
 
 const bootRoom = sharedRoomId();
 if (session && session.guest && bootRoom && session.roomId !== bootRoom) saveSession(null);

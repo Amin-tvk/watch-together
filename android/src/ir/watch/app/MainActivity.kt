@@ -51,6 +51,9 @@ class MainActivity : Activity() {
 
         val view = WebView(this)
         view.setBackgroundColor(Color.BLACK)
+        view.overScrollMode = View.OVER_SCROLL_NEVER
+        view.isVerticalScrollBarEnabled = false
+        view.isHorizontalScrollBarEnabled = false
         webView = view
         root.addView(
             view,
@@ -166,7 +169,7 @@ class MainActivity : Activity() {
             root.addView(serverSetup(root), FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         } else {
             appUpdate.start()
-            view.loadUrl(home)
+            view.loadUrl(startUrl(home))
         }
     }
 
@@ -299,6 +302,24 @@ class MainActivity : Activity() {
                 super.onBackPressed()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val url = startUrl(ServerUrl.get(this))
+        if (url.isNotEmpty()) webView?.loadUrl(url)
+    }
+
+    private fun startUrl(home: String): String {
+        val raw = intent?.dataString ?: return home
+        val cleaned = raw.replaceFirst("intent://", "https://").substringBefore("#Intent")
+        val uri = Uri.parse(cleaned)
+        if (uri.host != "watch.amintvk.ir") return home
+        val path = uri.encodedPath?.ifEmpty { "/" } ?: "/"
+        val query = uri.encodedQuery?.let { "?$it" } ?: ""
+        val fragment = uri.encodedFragment?.let { "#$it" } ?: ""
+        return "https://watch.amintvk.ir$path$query$fragment"
     }
 
     override fun onUserLeaveHint() {

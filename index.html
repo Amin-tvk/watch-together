@@ -9,7 +9,7 @@
   <link rel="apple-touch-icon" href="icon.png?v=2.4" />
   <link rel="stylesheet" href="styles.css?v=app-20261228" />
   <link rel="stylesheet" href="design-system.css?v=app-20261228" />
-  <link rel="stylesheet" href="watch-room.css?v=views-20261229" />
+  <link rel="stylesheet" href="watch-room.css?v=react-smooth-20261229" />
   <link rel="stylesheet" href="mini-player.css?v=ux-20261228" />
   <link rel="stylesheet" href="library.css?v=ux-20261228" />
 </head>
@@ -36,7 +36,7 @@
       <form id="guest-form" hidden>
         <label>Your name<input id="guest-name" maxlength="24" autocomplete="nickname" placeholder="Name" required /></label>
         <p id="guest-error" class="error" hidden></p>
-        <button type="submit">Ask to join</button>
+        <button type="submit">Watch</button>
       </form>
       <p id="guest-wait" class="lead" hidden>Waiting for the host to accept you.</p>
       <p class="switch-line">
@@ -45,6 +45,7 @@
         <button id="tab-register" class="linkish" type="button">New here? Register</button>
       </p>
       <p class="app-download" data-app-download>
+        <a class="download-btn" id="open-app" href="#" hidden>Open in the app</a>
         <a class="download-btn" href="/download.html">Get the Android app</a>
       </p>
     </section>
@@ -347,6 +348,18 @@
         <div id="subs-menu" class="quality-menu subs-menu" hidden></div>
         <div id="subtitle-layer" class="subtitle-layer" hidden></div>
         <div id="chat-float" class="chat-float" hidden></div>
+        <div id="film-reacts" class="film-reacts" aria-hidden="true"></div>
+        <div id="film-react-bar" class="film-react-bar" hidden>
+          <div id="film-react-menu" class="film-react-menu" aria-hidden="true">
+            <button type="button" data-film-react="👍" aria-label="React 👍">👍</button>
+            <button type="button" data-film-react="❤️" aria-label="React ❤️">❤️</button>
+            <button type="button" data-film-react="😂" aria-label="React 😂">😂</button>
+            <button type="button" data-film-react="😮" aria-label="React 😮">😮</button>
+            <button type="button" data-film-react="😢" aria-label="React 😢">😢</button>
+            <button type="button" data-film-react="🔥" aria-label="React 🔥">🔥</button>
+          </div>
+          <button id="film-react-toggle" type="button" aria-label="React" aria-expanded="false" aria-controls="film-react-menu">☺</button>
+        </div>
         <div id="center-controls" class="center-controls">
           <button id="skip-back" class="center-skip" type="button" aria-label="Back 10 seconds">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.2 5.2V2.4L7.2 6.2l4 3.8V7.4A5.6 5.6 0 1 1 6.2 13H4.4a7.4 7.4 0 1 0 6.8-7.8z"/></svg>
@@ -863,7 +876,7 @@
 
   <script src="hls.min.js"></script>
   <script src="browse.js?v=sync-20261229h"></script>
-  <script src="app.js?v=views-20261229"></script>
+  <script src="app.js?v=react-smooth-20261229"></script>
   <script src="link-subtitles.js?v=sync-20261229k"></script>
   <script src="watch-room.js?v=guest-20261229"></script>
   <script src="mini-player.js?v=mini-preview-20261227"></script>
