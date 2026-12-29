@@ -136,7 +136,12 @@ function wTone(value) {
   return hash % 5;
 }
 
-function wArtwork(item, title, wide = false) {
+function wRoomPoster(entry) {
+  if (!entry || !entry.poster || !session) return "";
+  return `/social/rooms/${encodeURIComponent(entry.id)}/poster?token=${encodeURIComponent(session.token)}&v=${encodeURIComponent(entry.poster)}`;
+}
+
+function wArtwork(item, title, wide = false, poster = "") {
   const art = wEl("span", `w-art w-tone-${wTone((item && item.Id) || title)}`);
   const fallback = wEl("span", "w-art-fallback");
   fallback.setAttribute("aria-hidden", "true");
@@ -144,7 +149,7 @@ function wArtwork(item, title, wide = false) {
   symbol.appendChild(wIcon("film"));
   fallback.append(symbol, wText("span", "w-art-title", title || "Watch"));
   art.appendChild(fallback);
-  const url = wImage(item, wide);
+  const url = wImage(item, wide) || poster;
   if (url) {
     const img = wEl("img");
     img.alt = "";
@@ -263,9 +268,9 @@ function renderHero() {
   w("w-home-empty").hidden = true;
   const title = live ? (live.title || live.name) : featured.Name;
   const current = Boolean(live && room && room.id === live.id);
-  if (!wChanged("hero", [live && { ...live, serverTime: 0 }, item, current, Boolean(room), session && session.userId])) return;
+  if (!wChanged("hero", [live && { ...live, serverTime: 0 }, item, current, Boolean(room), session && session.userId, live && live.poster])) return;
 
-  art.replaceChildren(wArtwork(item, title, true));
+  art.replaceChildren(wArtwork(item, title, true, live ? wRoomPoster(live) : ""));
   w("now-title").textContent = title;
   explore.hidden = false;
   wSetButtonLabel(explore, "Explore Library");
@@ -402,7 +407,7 @@ function wRoomCard(entry, manage) {
   card.classList.toggle("is-current", mine);
   const join = wButton("", "w-room-cover", () => wRun(() => openBrowseRoom(entry.id), join));
   join.setAttribute("aria-label", `${mine ? "Return to" : active ? "Join" : "Open"} ${entry.name}`);
-  join.appendChild(wArtwork(wRoomItem(entry), entry.title || entry.name, true));
+  join.appendChild(wArtwork(wRoomItem(entry), entry.title || entry.name, true, wRoomPoster(entry)));
   const status = wEl("span", `w-badge w-room-status is-${state}`);
   status.append(wEl("span", "w-status-dot"), document.createTextNode(label));
   join.appendChild(status);

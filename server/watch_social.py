@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -497,6 +498,7 @@ def room_summary(room, hosts=None):
         "hostPresent": room["hostId"] in room["members"],
         "title": source.get("title") or "",
         "itemId": source.get("itemId") if source.get("kind") == "library" else "",
+        "poster": room_poster_key(room),
         "paused": bool(playback["paused"]),
         "position": float(playback.get("position") or 0),
         "positionAt": float(playback.get("at") or 0),
@@ -508,6 +510,108 @@ def room_summary(room, hosts=None):
         } if schedule else None,
         "private": bool(room.get("private")),
     }
+
+
+def room_poster_key(room):
+    source = room.get("source") or {}
+    if source.get("kind") == "upload" and source.get("uploadId"):
+        return str(source["uploadId"])
+    if source.get("kind") == "downloaded" and source.get("mediaId"):
+        return str(source["mediaId"])
+    return ""
+
+
+def downloaded_media_path(media_id):
+    getter = globals().get("get_downloaded_media")
+    if not getter or not re.fullmatch(r"[a-f0-9-]{36}", str(media_id or "")):
+        return None
+    media = getter()
+    item = media.items.get(media_id)
+    if not item or not item.get("available") or not item.get("format"):
+        return None
+    path = Path(media.root) / f"{media_id}.{item['format']}"
+    if path.is_symlink() or not path.is_file():
+        return None
+    return path
+
+
+def poster_source_path(room, media_id=""):
+    source = room.get("source") or {}
+    if media_id:
+        return downloaded_media_path(media_id)
+    if source.get("kind") == "upload" and source.get("uploadId"):
+        return get_uploads().poster_path(room, source["uploadId"])
+    if source.get("kind") == "downloaded" and source.get("mediaId"):
+        return downloaded_media_path(source["mediaId"])
+    return None
+
+
+def write_poster(source_path, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".tmp.jpg")
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", "1", "-i", str(source_path), "-frames:v", "1",
+        "-vf", "scale=640:-2", str(tmp),
+    ]
+    try:
+        subprocess.run(command, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        command[command.index("-ss") + 1] = "0"
+        subprocess.run(command, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not tmp.is_file() or tmp.stat().st_size < 32:
+        raise OSError("poster missing")
+    tmp.replace(dest)
+
+
+async def handle_poster(writer, method, path, headers, query):
+    room_poster = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/poster", path)
+    item_poster = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/downloaded/([a-f0-9-]{36})/poster", path)
+    if method not in ("GET", "HEAD") or not (room_poster or item_poster):
+        writer.write(json_response(404, {"error": "Not found"}))
+        await writer.drain()
+        return
+    token = bearer(headers) or query_value(query, "token")
+    user = await asyncio.to_thread(user_from_token, token)
+    room_id = (room_poster or item_poster).group(1)
+    room = rooms.get(room_id)
+    if not user or not room or not can_see_room(room, user["id"]):
+        writer.write(json_response(401, {"error": "Sign in first"}))
+        await writer.drain()
+        return
+    media_id = item_poster.group(2) if item_poster else ""
+    if media_id:
+        getter = globals().get("get_downloaded_media")
+        media = getter() if getter else None
+        if not media or not (media.can_view(user) or user.get("guest")):
+            writer.write(json_response(403, {"error": "You do not have permission to access downloaded media."}))
+            await writer.drain()
+            return
+    source_path = poster_source_path(room, media_id)
+    if source_path is None:
+        writer.write(json_response(404, {"error": "No picture for this video yet"}))
+        await writer.drain()
+        return
+    key = media_id or room_poster_key(room) or "poster"
+    stamp = int(source_path.stat().st_mtime)
+    dest = DATA / "posters" / f"{key}-{stamp}.jpg"
+    try:
+        if not dest.is_file():
+            await asyncio.to_thread(write_poster, source_path, dest)
+        body = b"" if method == "HEAD" else dest.read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        writer.write(json_response(404, {"error": "No picture for this video yet"}))
+        await writer.drain()
+        return
+    header = (
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: image/jpeg\r\n"
+        f"Content-Length: {0 if method == 'HEAD' else len(body)}\r\n"
+        "Cache-Control: private, max-age=3600\r\n"
+        "Connection: close\r\n\r\n"
+    )
+    writer.write(header.encode("utf-8") + body)
+    await writer.drain()
 
 
 def can_see_room(room, user_id):
@@ -2336,6 +2440,14 @@ async def handle(reader, writer):
     if library_stream:
         try:
             await handle_library_media(writer, method, library_stream, headers, query)
+        except (ConnectionError, ConnectionResetError, asyncio.CancelledError, TimeoutError, OSError):
+            pass
+        writer.close()
+        return
+
+    if path.endswith("/poster"):
+        try:
+            await handle_poster(writer, method, path, headers, query)
         except (ConnectionError, ConnectionResetError, asyncio.CancelledError, TimeoutError, OSError):
             pass
         writer.close()

@@ -675,6 +675,21 @@ class LocalMedia:
             and item["state"] == "ready"
         ]
 
+    def poster_path(self, room, upload_id):
+        item = self.items.get(upload_id)
+        if (
+            not item or item["room"] != room["id"] or item.get("retired")
+            or item["state"] != "ready" or not item.get("ext")
+        ):
+            return None
+        incoming = self.incoming / upload_id / f"{upload_id}{item['ext']}"
+        if incoming.is_file() and not incoming.is_symlink():
+            return incoming
+        playlist = self.processed / upload_id / "index.m3u8"
+        if playlist.is_file() and not playlist.is_symlink():
+            return playlist
+        return None
+
     def asset_source(self, room, upload_id):
         item = self.items.get(upload_id)
         if (

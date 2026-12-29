@@ -330,14 +330,14 @@
     box.hidden = !message;
   }
 
-  function libraryButton(title, subtitle, item, active, action) {
+  function libraryButton(title, subtitle, item, active, action, poster) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "wr-library-item";
     if (active) button.classList.add("is-active");
     const art = document.createElement("span");
     art.className = "wr-library-art";
-    const url = item ? wImage(item, true) || wImage(item, false) : "";
+    const url = (item ? wImage(item, true) || wImage(item, false) : "") || poster || "";
     if (url) {
       const img = document.createElement("img");
       img.src = url;
@@ -420,6 +420,9 @@
       }
       details.push(item.available ? "Available" : "Unavailable");
       if (item.available && !item.browserCompatible) details.push("May not play in this browser");
+      const poster = item.available && item.mediaId && session
+        ? `/social/rooms/${encodeURIComponent(room.id)}/downloaded/${encodeURIComponent(item.mediaId)}/poster?token=${encodeURIComponent(session.token)}`
+        : "";
       const button = libraryButton(
         item.title || "Untitled", details.join(" · "), null,
         Boolean(source && source.kind === "downloaded" && source.mediaId === item.mediaId),
@@ -431,6 +434,7 @@
           );
           if (room && room.id === roomId) await enterRoom(data.room);
         },
+        poster,
       );
       if (!item.available || !downloadedCanSelect) button.disabled = true;
       list.appendChild(button);
@@ -534,8 +538,11 @@
     const item = source && source.kind === "library"
       ? libraryItems.find((entry) => entry.Id === source.itemId)
       : null;
-    const image = item ? wImage(item, true) || wImage(item, false) : "";
-    const nextArt = `${source ? JSON.stringify([source.kind, source.itemId, source.uploadId]) : ""}|${image}`;
+    const poster = room && room.poster && session
+      ? `/social/rooms/${encodeURIComponent(room.id)}/poster?token=${encodeURIComponent(session.token)}&v=${encodeURIComponent(room.poster)}`
+      : "";
+    const image = (item ? wImage(item, true) || wImage(item, false) : "") || poster;
+    const nextArt = `${source ? JSON.stringify([source.kind, source.itemId, source.uploadId, source.mediaId, room && room.poster]) : ""}|${image}`;
     if (nextArt !== artSignature) {
       artSignature = nextArt;
       const art = el("wr-media-art");

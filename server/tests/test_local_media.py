@@ -318,6 +318,16 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(self.request("GET", self.asset(upload_id, source["file"], self.other), token="token-c")[0], 404)
                 self.assertEqual(self.request("GET", self.asset(upload_id, "status.json"))[0], 404)
                 self.assertEqual(self.request("GET", self.asset(upload_id, "..%2f..%2fetc"))[0], 404)
+                status, _, rooms = self.request("GET", "/rooms")
+                self.assertEqual(status, 200)
+                listed = next(entry for entry in json.loads(rooms)["rooms"] if entry["id"] == self.room)
+                self.assertEqual(listed["poster"], upload_id)
+                poster = f"/rooms/{self.room}/poster?token=token-a"
+                status, headers, body = self.request("GET", poster, token=None)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "image/jpeg")
+                self.assertTrue(body.startswith(b"\xff\xd8"))
+                self.assertEqual(self.request("GET", f"/rooms/{self.room}/poster", token=None)[0], 401)
 
     def test_03_hls_processing_and_subtitles(self):
         cases = [
