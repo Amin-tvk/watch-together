@@ -277,8 +277,14 @@ class PlaybackSyncTests(UploadTests):
         self.assertEqual(self.api("join", token="token-b")[0], 200)
         guest.send({"type": "progress", "roomId": self.room, "position": 33.5, "paused": False})
         state = host.receive(lambda m: m["type"] == "views")
-        seen = {item["userId"]: item["position"] for item in state["views"]}
-        self.assertEqual(seen["b"], 33.5)
+        seen = {item["userId"]: item for item in state["views"]}
+        self.assertEqual(seen["b"]["position"], 33.5)
+        self.assertFalse(seen["b"]["paused"])
+        self.assertIsInstance(seen["b"]["at"], float)
+        guest.send({"type": "progress", "roomId": self.room, "position": 41, "paused": True})
+        state = host.receive(lambda m: m["type"] == "views" and any(item["userId"] == "b" and item["position"] == 41 for item in m["views"]))
+        seen = {item["userId"]: item for item in state["views"]}
+        self.assertTrue(seen["b"]["paused"])
 
     def test_sync_multiple_sessions_and_reconnect(self):
         status, payload = self.select()
@@ -628,6 +634,29 @@ class PlaybackSyncTests(UploadTests):
         guest.send({"type": "chat", "roomId": room_id, "text": "missing", "replyTo": "nope"})
         plain = guest.receive(lambda message: message["type"] == "chat" and message["message"]["text"] == "missing")["message"]
         self.assertNotIn("reply", plain)
+
+    def test_slow_host_socket_does_not_delay_the_other_viewer(self):
+        status, payload = self.select()
+        self.assertEqual(status, 200)
+        version = payload["room"]["sourceVersion"]
+        host = self.connect()
+        guest = self.connect("token-b")
+        writer = self.social.clients[host.hello["connectionId"]]["writer"]
+        original = writer.drain
+
+        async def stuck():
+            await asyncio.sleep(8)
+            await original()
+
+        writer.drain = stuck
+        started = time.monotonic()
+        host.send({
+            "type": "playback", "paused": False, "position": 15,
+            "action": "playback", "roomId": self.room, "sourceVersion": version,
+        })
+        message = guest.receive(lambda item: item["type"] == "playback")
+        self.assertEqual(message["playback"]["position"], 15)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_ffmpeg_error_hides_the_source_url(self):
         hidden = self.social.safe_ffmpeg_error(b"failed https://cdn.example/movie.mkv?token=secret now")

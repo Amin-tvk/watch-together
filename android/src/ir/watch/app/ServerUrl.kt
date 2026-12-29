@@ -4,11 +4,15 @@ import android.app.Activity
 import android.content.Context
 
 object ServerUrl {
+    const val HOME = "https://watch.amintvk.ir/"
     private const val PREFS = "watch"
     private const val KEY = "server"
 
-    fun get(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "")?.trim().orEmpty()
+    fun get(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY, "") != HOME) prefs.edit().putString(KEY, HOME).apply()
+        return HOME
+    }
 
     fun save(context: Context, value: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, value).apply()

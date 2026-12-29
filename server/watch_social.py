@@ -555,13 +555,11 @@ def room_views(room):
 
 async def publish_views(room):
     payload = json.dumps({"type": "views", "roomId": room["id"], "views": room_views(room)}, ensure_ascii=False)
-    for client in list(clients.values()):
-        if client["user"]["id"] != room["hostId"]:
-            continue
-        try:
-            await ws_send(client["writer"], payload)
-        except Exception:
-            pass
+    await fanout([
+        (key, client["writer"])
+        for key, client in list(clients.items())
+        if client["user"]["id"] == room["hostId"]
+    ], payload)
 
 
 def current_playback(room):
@@ -814,16 +812,11 @@ def presence_list():
 
 async def send_to_user(user_id, payload):
     raw = json.dumps(payload, ensure_ascii=False)
-    dead = []
-    for key, client in list(clients.items()):
-        if client["user"]["id"] != user_id:
-            continue
-        try:
-            await ws_send(client["writer"], raw)
-        except Exception:
-            dead.append(key)
-    for key in dead:
-        clients.pop(key, None)
+    await fanout([
+        (key, client["writer"])
+        for key, client in list(clients.items())
+        if client["user"]["id"] == user_id
+    ], raw)
 
 
 async def notify_friend_change(*user_ids):
@@ -832,32 +825,22 @@ async def notify_friend_change(*user_ids):
 
 
 async def broadcast(payload, skip=None):
-    dead = []
     raw = json.dumps(payload, ensure_ascii=False)
-    for key, client in list(clients.items()):
-        if skip and key == skip:
-            continue
-        try:
-            await ws_send(client["writer"], raw)
-        except Exception:
-            dead.append(key)
-    for key in dead:
-        clients.pop(key, None)
+    await fanout([
+        (key, client["writer"])
+        for key, client in list(clients.items())
+        if not (skip and key == skip)
+    ], raw)
 
 
 async def broadcast_room(room, payload):
     raw = json.dumps(payload, ensure_ascii=False)
     members = set(room["members"])
-    dead = []
-    for key, client in list(clients.items()):
-        if client["user"]["id"] not in members:
-            continue
-        try:
-            await ws_send(client["writer"], raw)
-        except Exception:
-            dead.append(key)
-    for key in dead:
-        clients.pop(key, None)
+    await fanout([
+        (key, client["writer"])
+        for key, client in list(clients.items())
+        if client["user"]["id"] in members
+    ], raw)
 
 
 async def publish_rooms():
@@ -1997,6 +1980,28 @@ async def ws_send(writer, text):
         header.extend(length.to_bytes(8, "big"))
     writer.write(header + payload)
     await writer.drain()
+
+
+async def deliver(writer, text):
+    # A viewer with a full send buffer must not hold the room clock for everyone else.
+    await asyncio.wait_for(ws_send(writer, text), 2)
+
+
+async def fanout(pairs, text):
+    async def one(key, writer):
+        try:
+            await deliver(writer, text)
+            return None
+        except Exception:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return key
+    dead = await asyncio.gather(*(one(key, writer) for key, writer in pairs))
+    for key in dead:
+        if key:
+            clients.pop(key, None)
 
 
 async def ws_recv(reader):

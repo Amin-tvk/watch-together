@@ -2,15 +2,18 @@ package ir.watch.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.util.Rational
 import android.view.WindowManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
@@ -35,6 +38,8 @@ class MainActivity : Activity() {
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPermission: PermissionRequest? = null
     private var immersive = false
+    private var watching = false
+    private var keepWebView = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,6 +99,11 @@ class MainActivity : Activity() {
                     }
                     applyImmersive()
                 }
+            }
+
+            @JavascriptInterface
+            fun setWatching(active: Boolean) {
+                watching = active
             }
         }, "WatchApp")
 
@@ -291,13 +301,34 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (watching) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(inPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(inPictureInPictureMode, newConfig)
+        keepWebView = inPictureInPictureMode
+        val flag = if (inPictureInPictureMode) "true" else "false"
+        webView?.evaluateJavascript("document.body.classList.toggle('pip-mode',$flag)", null)
+        if (inPictureInPictureMode) webView?.onResume()
+    }
+
+    private fun enterPip() {
+        if (Build.VERSION.SDK_INT < 26 || isInPictureInPictureMode) return
+        keepWebView = true
+        val params = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+        if (!enterPictureInPictureMode(params)) keepWebView = false
+    }
+
     override fun onPause() {
-        webView?.onPause()
+        if (!keepWebView) webView?.onPause()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        keepWebView = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
         webView?.onResume()
         if (::appUpdate.isInitialized) appUpdate.onResume()
     }

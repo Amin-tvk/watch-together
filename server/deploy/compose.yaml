@@ -13,7 +13,7 @@ services:
       - ./media:/media
     environment:
       - TZ=Asia/Tehran
-      - JELLYFIN_PublishedServerUrl=http://212.80.24.140:8096
+      - JELLYFIN_PublishedServerUrl=https://watch.amintvk.ir/jellyfin
 
   media-worker:
     build:

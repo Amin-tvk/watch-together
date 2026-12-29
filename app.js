@@ -1928,6 +1928,7 @@ async function enterRoom(next, options = {}) {
   const mediaChanged = sameRoom && canInRoom("media") !== canInRoom("media", next);
   const lostVoice = sameRoom && canInRoom("voice") && !canInRoom("voice", next);
   room = next;
+  if (Array.isArray(next.views)) rememberViews(next.views);
   enteredRoomId = next.id;
   if (lostVoice) stopVoice(false);
   if (lostPlayback) {
@@ -2574,13 +2575,33 @@ function renderHostViews() {
     const name = document.createElement("strong");
     name.textContent = view.userId === session.userId ? "You" : (view.name || "Viewer");
     const time = document.createElement("span");
-    const position = view.userId === session.userId ? playbackTime() : view.position;
+    const position = shownViewPosition(view);
     const known = typeof position === "number";
     time.textContent = known ? formatTime(position) : "--:--";
-    if (known && Math.abs(position - roomTime) > 3) chip.classList.add("is-behind");
+    const age = typeof view.receivedAt === "number" ? (performance.now() - view.receivedAt) / 1000 : 0;
+    if (view.userId !== session.userId && age > 8) chip.classList.add("is-stale");
+    else if (known && Math.abs(position - roomTime) > 3) chip.classList.add("is-behind");
     chip.append(name, time);
     return chip;
   }));
+}
+
+function shownViewPosition(view) {
+  if (view.userId === session.userId) return playbackTime();
+  if (typeof view.position !== "number") return null;
+  if (view.paused || typeof view.receivedAt !== "number") return view.position;
+  const age = Math.max(0, (performance.now() - view.receivedAt) / 1000);
+  return age > 8 ? view.position : view.position + age;
+}
+
+function rememberViews(views) {
+  const previous = new Map((room.views || []).map((view) => [view.userId, view]));
+  const receivedAt = performance.now();
+  room.views = (views || []).map((view) => {
+    const old = previous.get(view.userId);
+    const same = old && old.at === view.at && old.position === view.position && old.paused === view.paused;
+    return { ...view, receivedAt: same && typeof old.receivedAt === "number" ? old.receivedAt : receivedAt };
+  });
 }
 
 function reportViewerProgress() {
@@ -2591,6 +2612,9 @@ function reportViewerProgress() {
     position: playbackTime(),
     paused: video.paused,
   });
+  if (window.WatchApp && WatchApp.setWatching) {
+    WatchApp.setWatching(!playerDismissed && !video.paused && !video.ended);
+  }
 }
 
 function connectSocket() {
@@ -2650,7 +2674,7 @@ function connectSocket() {
       }
     }
     if (data.type === "views" && room && data.roomId === room.id) {
-      room.views = data.views || [];
+      rememberViews(data.views);
       renderHostViews();
     }
     if (data.type === "playback" && room && data.roomId === room.id) {
@@ -3385,8 +3409,13 @@ setInterval(() => {
 }, 4000);
 
 setInterval(() => {
-  if (!document.hidden) reportViewerProgress();
-}, 2000);
+  reportViewerProgress();
+  renderHostViews();
+}, 1000);
+
+["play", "pause", "seeked"].forEach((name) => {
+  video.addEventListener(name, reportViewerProgress);
+});
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && room && room.source && remotePlayback) applyRemotePlayback(true);

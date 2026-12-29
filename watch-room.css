@@ -266,6 +266,20 @@
 }
 #player .host-view span { font-variant-numeric: tabular-nums; color: #fff; }
 #player .host-view.is-behind span { color: #ffb4b4; }
+#player .host-view.is-stale span { color: rgba(255, 255, 255, 0.45); }
+body.pip-mode #player .chrome,
+body.pip-mode #player .host-views,
+body.pip-mode .watch-chat,
+body.pip-mode #chat-panel { display: none !important; }
+body.pip-mode #player,
+body.pip-mode #player .video-shell,
+body.pip-mode #player video {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  background: #000;
+}
+body.pip-mode #player video { object-fit: contain; }
 #player #seek {
   order: -1;
   flex: 0 0 100%;
