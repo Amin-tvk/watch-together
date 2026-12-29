@@ -1,4 +1,10 @@
-const SERVER = location.protocol === "https:" ? "/jellyfin" : "http://212.80.24.140:8096";
+if (navigator.serviceWorker) {
+  navigator.serviceWorker.getRegistrations().then((registrations) => {
+    registrations.forEach((registration) => registration.unregister());
+  }).catch(() => {});
+}
+
+const SERVER = "/jellyfin";
 const SOCIAL = "/social";
 const TICKS = 10000000;
 const QUALITY = {
@@ -37,6 +43,15 @@ let knownDuration = 0;
 let libraryDuration = 0;
 let switchingQuality = false;
 let stallCount = 0;
+let originalBroken = false;
+let qualityLoadedAt = 0;
+let pictureTimer = null;
+let resumeNeeded = false;
+let localBehind = false;
+let holdLocal = false;
+let heldPosition = 0;
+const LIVE_WINDOW = 300;
+const LIVE_EDGE = 2;
 let autoUpTimer = null;
 let linkPlayback = "";
 let subtitleTracks = [];
@@ -76,6 +91,12 @@ let friendsState = { friends: [], incoming: [], outgoing: [] };
 let viewingPerson = null;
 let personReturn = "home";
 let seeking = false;
+let playerDismissed = false;
+let enteredRoomId = null;
+let renderedChatRoom = null;
+let renderedUploadKey = null;
+let renderedWatchKey = null;
+const pendingSourceSelections = [];
 let chromeTimer = null;
 const EMOJI_CHOICES = [
   { id: "kitty", label: "Hello Kitty" },
@@ -127,6 +148,7 @@ function saveSession(next) {
 }
 
 function show(name) {
+  if (window.WatchMiniPlayer) WatchMiniPlayer.beforeNavigate(name);
   const app = document.getElementById("app");
   const inApp = name === "home" || name === "player";
   screens.login.hidden = name !== "login";
@@ -143,6 +165,13 @@ function show(name) {
     screenName = name;
   }
   paintContinue();
+  if (name === "player" && playerDismissed && room) {
+    playerDismissed = false;
+    if (window.WatchMiniPlayer) WatchMiniPlayer.sync();
+    explicitSeekPublished = false;
+    loadRoomSource(room);
+  }
+  if (window.WatchMiniPlayer) WatchMiniPlayer.sync();
   if (name === "home") {
     syncBrowseNavigation();
     renderContinueWatching();
@@ -154,14 +183,16 @@ function menusOpen() {
 }
 
 function handleBack() {
+  if (window.WatchLibrary && WatchLibrary.back()) return true;
+  if (window.WatchRoomUI && WatchRoomUI.closeDialog()) return true;
   if (closeBrowseDialogs()) return true;
   if (!screens.setup.hidden) return true;
   if (!screens.person.hidden) {
-    show(personReturn);
+    show(personReturn === "player" && !room ? "home" : personReturn);
     return true;
   }
   if (!screens.profile.hidden) {
-    show(profileReturn);
+    show(profileReturn === "player" && !room ? "home" : profileReturn);
     return true;
   }
   if (menusOpen()) {
@@ -225,7 +256,56 @@ async function api(path, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 
+let membershipRequests = 0;
+let membershipRevision = 0;
+let membershipCheck = null;
+
 async function social(path, options = {}) {
+  const changesMembership = options.method === "POST"
+    && (path === "/rooms" || /^\/rooms\/[^/]+\/(join|leave|close)$/.test(path));
+  if (!changesMembership) return socialRequest(path, options);
+  membershipRequests += 1;
+  membershipRevision += 1;
+  try {
+    return await socialRequest(path, options);
+  } finally {
+    setTimeout(() => { membershipRequests -= 1; }, 0);
+  }
+}
+
+async function reconcileAccountRoom(people) {
+  if (!room || !session || membershipRequests) return;
+  const me = (people || []).find((person) => person.userId === session.userId);
+  if (!me || (me.roomId || "") === room.id) return;
+  if (membershipCheck) return;
+
+  const roomId = room.id;
+  const currentSession = session;
+  const revision = membershipRevision;
+  membershipCheck = (async () => {
+    try {
+      const data = await socialRequest("/people");
+      if (!room || room.id !== roomId || session !== currentSession
+          || membershipRequests || revision !== membershipRevision) return;
+      const current = (data.people || []).find((person) => person.userId === session.userId);
+      if (!current || (current.roomId || "") === roomId) return;
+      const wasWatching = screenName === "player";
+      releaseCurrentRoom(false);
+      if (wasWatching) show("home");
+      paintContinue();
+      showToast(current.roomName
+        ? `Your account moved to ${current.roomName} in another session.`
+        : "Your account left this room in another session.", false);
+    } catch {
+      // A later presence update or reconnection will check membership again.
+    } finally {
+      membershipCheck = null;
+    }
+  })();
+  await membershipCheck;
+}
+
+async function socialRequest(path, options = {}) {
   const headers = {
     ...(session ? { Authorization: authHeader(session.token) } : {}),
     ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -361,7 +441,28 @@ function renderProfileChrome() {
   );
 }
 
+function sharedRoomId() {
+  const roomId = new URLSearchParams(location.search).get("room") || "";
+  return /^[A-Za-z0-9]+$/.test(roomId) ? roomId : "";
+}
+
+function showGuestGate(roomId) {
+  show("login");
+  document.getElementById("login-form").hidden = true;
+  document.querySelector("#login .switch-line").hidden = true;
+  document.getElementById("guest-form").hidden = false;
+  document.querySelector("#login h1").textContent = "Watch as guest";
+  document.getElementById("auth-lead").textContent = "Enter a name to watch. Guests cannot chat or use voice.";
+  document.getElementById("guest-form").dataset.roomId = roomId;
+}
+
 async function enterApp() {
+  if (session.guest) {
+    profile = await social("/me");
+    connectSocket();
+    await joinRoom(session.roomId);
+    return;
+  }
   const ready = await loadProfile();
   if (!ready) return;
   renderProfileChrome();
@@ -371,6 +472,14 @@ async function enterApp() {
   await loadFriends();
   connectSocket();
   startPolling();
+  const shared = sharedRoomId();
+  if (shared) {
+    try {
+      await joinRoom(shared);
+    } catch (error) {
+      showToast(error.message || "Could not join that room", false);
+    }
+  }
 }
 
 async function loadHome() {
@@ -449,6 +558,7 @@ function personCard(person, subtitle) {
 
 function renderPeople(people) {
   browsePeople = people || [];
+  if (window.WatchRoomUI) WatchRoomUI.renderVoice();
   const box = document.getElementById("people");
   box.innerHTML = "";
   for (const person of people || []) {
@@ -524,6 +634,8 @@ function renderFriends(payload) {
   if (profileFriends) {
     profileFriends.innerHTML = "";
     friends.forEach((person) => profileFriends.appendChild(personCard(person)));
+    const friendsEmpty = document.getElementById("profile-friends-empty");
+    if (friendsEmpty) friendsEmpty.hidden = friends.length > 0;
   }
   const empty = document.getElementById("profile-requests-empty");
   if (empty) empty.hidden = (friendsState.incoming || []).length > 0;
@@ -733,6 +845,13 @@ function pickAutoQuality() {
 }
 
 function streamUrl(item, quality, startSeconds) {
+  if (session && session.guest) {
+    let url = `${SOCIAL}/rooms/${encodeURIComponent(room.id)}/library/stream?token=${encodeURIComponent(session.token)}`;
+    if (quality && quality !== "original" && quality !== "auto") {
+      url += `&quality=${encodeURIComponent(quality)}&start=${encodeURIComponent(String(startSeconds || 0))}`;
+    }
+    return url;
+  }
   const token = encodeURIComponent(session.token);
   if (quality === "original") {
     return `${SERVER}/Videos/${item.Id}/stream.mp4?Static=true&api_key=${token}`;
@@ -756,6 +875,7 @@ function linkStreamUrl(quality, startSeconds) {
 function resetQualityState() {
   qualityMode = "auto";
   activeQuality = "original";
+  originalBroken = false;
   sourceHeight = 0;
   streamOffset = 0;
   knownDuration = 0;
@@ -763,6 +883,12 @@ function resetQualityState() {
   stallCount = 0;
   linkPlayback = "";
   clearTimeout(autoUpTimer);
+  clearTimeout(pictureTimer);
+  resumeNeeded = false;
+  localBehind = false;
+  holdLocal = false;
+  heldPosition = 0;
+  syncResumePrompt();
   document.getElementById("quality-menu").hidden = true;
   clearSubtitles();
 }
@@ -803,6 +929,7 @@ function renderSubtitleMenu() {
   off.textContent = "Off";
   off.classList.toggle("on", !subtitlesOn || activeSubtitle < 0);
   off.addEventListener("click", () => {
+    if (window.WatchLinkSubtitles) WatchLinkSubtitles.chose();
     subtitlesOn = false;
     activeSubtitle = -1;
     subtitleCues = [];
@@ -825,18 +952,28 @@ function renderSubtitleMenu() {
     choice.classList.toggle("on", subtitlesOn && activeSubtitle === index);
     choice.addEventListener("click", () => {
       menu.hidden = true;
+      if (window.WatchLinkSubtitles) WatchLinkSubtitles.chose();
       selectSubtitle(index);
     });
     menu.appendChild(choice);
   });
+  if (window.WatchLinkSubtitles) WatchLinkSubtitles.renderMenu(menu);
   const on = subtitlesOn && activeSubtitle >= 0;
   button.classList.toggle("on", on);
   if (fsButton) fsButton.classList.toggle("on", on);
 }
 
+// The clock can jump before the decoder has a frame for that moment.
+function pictureLoading() {
+  return video.seeking || pendingSeek !== null || video.readyState < 2;
+}
+
 function paintSubtitle() {
   const layer = document.getElementById("subtitle-layer");
-  if (!subtitlesOn || activeSubtitle < 0 || !subtitleCues.length) {
+  const busy = Boolean(room && room.source && !video.ended && !video.error
+    && (video.seeking || pendingSeek !== null || switchingQuality || (!video.paused && video.readyState < 3)));
+  screens.player.classList.toggle("is-buffering", busy);
+  if (!subtitlesOn || activeSubtitle < 0 || !subtitleCues.length || pictureLoading()) {
     layer.hidden = true;
     layer.textContent = "";
     return;
@@ -850,12 +987,15 @@ function paintSubtitle() {
 async function selectSubtitle(index) {
   const track = subtitleTracks[index];
   if (!track) return;
+  if (track.linkId && window.WatchLinkSubtitles) return WatchLinkSubtitles.select(index);
   const generation = playerGeneration;
   subtitlesOn = true;
   activeSubtitle = index;
   try {
     const token = encodeURIComponent(session.token);
-    const url = track.uploadUrl || `${SERVER}/Videos/${track.itemId}/${track.sourceId}/Subtitles/${track.index}/Stream.vtt?api_key=${token}`;
+    const url = track.uploadUrl || (session.guest
+      ? `${SOCIAL}/rooms/${encodeURIComponent(room.id)}/library/subtitles/${track.index}?token=${token}`
+      : `${SERVER}/Videos/${track.itemId}/${track.sourceId}/Subtitles/${track.index}/Stream.vtt?api_key=${token}`);
     const response = await fetch(url);
     if (!response.ok) throw new Error("Subtitle failed");
     const cues = parseVtt(await response.text());
@@ -871,6 +1011,7 @@ async function selectSubtitle(index) {
 }
 
 function clearSubtitles() {
+  if (window.WatchLinkSubtitles) WatchLinkSubtitles.clear();
   subtitleTracks = [];
   subtitleCues = [];
   activeSubtitle = -1;
@@ -882,7 +1023,7 @@ function clearSubtitles() {
 function paintStatus() {
   const live = document.getElementById("status-live");
   const playing = !video.paused && !video.ended && Boolean(video.currentSrc);
-  live.textContent = playing ? "Live" : "Paused";
+  live.textContent = playing ? "Playing" : "Paused";
   live.classList.toggle("live", playing);
   document.getElementById("status-quality").textContent = qualityLabel();
   const count = room ? room.memberCount || 1 : 1;
@@ -892,6 +1033,22 @@ function paintStatus() {
 async function loadLibraryHeight(itemId) {
   const generation = playerGeneration;
   try {
+    if (session.guest) {
+      const info = await social(`/rooms/${encodeURIComponent(room.id)}/library-info`);
+      if (generation !== playerGeneration || !room) return;
+      sourceHeight = Number(info.height) || 0;
+      if (info.duration) {
+        libraryDuration = info.duration;
+        knownDuration = libraryDuration;
+      }
+      subtitleTracks = (info.subtitles || []).map((entry) => ({
+        index: entry.index,
+        sourceId: info.sourceId,
+        itemId,
+        label: entry.label,
+        preferred: Boolean(entry.preferred),
+      }));
+    } else {
     const item = await api(`/Users/${session.userId}/Items/${itemId}?Fields=MediaStreams,MediaSources`);
     if (generation !== playerGeneration || !room) return;
     const stream = (item.MediaStreams || []).find((entry) => entry.Type === "Video");
@@ -910,6 +1067,7 @@ async function loadLibraryHeight(itemId) {
         label: entry.DisplayTitle || entry.Language || `Subtitle ${entry.Index}`,
         preferred: Boolean(entry.IsDefault || entry.IsForced),
       }));
+    }
     const preferred = subtitleTracks.findIndex((entry) => entry.preferred);
     if (subtitleTracks.length) await selectSubtitle(preferred >= 0 ? preferred : 0);
     else clearSubtitles();
@@ -924,11 +1082,14 @@ async function loadLibraryHeight(itemId) {
 }
 
 function isUploadedSource() {
-  return Boolean(room && room.source && room.source.kind === "upload");
+  return Boolean(room && room.source && ["upload", "downloaded"].includes(room.source.kind));
 }
 
 function uploadMediaUrl(file, targetRoom = room) {
   const source = targetRoom.source;
+  if (source.kind === "downloaded") {
+    return `${SOCIAL}/rooms/${encodeURIComponent(targetRoom.id)}/downloaded/${encodeURIComponent(source.mediaId)}/stream?token=${encodeURIComponent(session.token)}`;
+  }
   return `${SOCIAL}/rooms/${encodeURIComponent(targetRoom.id)}/uploads/${encodeURIComponent(source.uploadId)}/${encodeURIComponent(file)}?token=${encodeURIComponent(session.token)}`;
 }
 
@@ -953,7 +1114,7 @@ function loadUploadedSource(next, startSeconds = 0, paused = true) {
   linkPlayback = "";
   const stream = uploadMediaUrl(source.file, next);
   const restore = () => {
-    if (generation !== uploadGeneration || !room || room.id !== next.id || !room.source || room.source.uploadId !== source.uploadId) return;
+    if (generation !== uploadGeneration || !room || room.id !== next.id || !room.source || room.source.uploadId !== source.uploadId || room.source.mediaId !== source.mediaId) return;
     const playback = remotePlayback || next.playback;
     let target = Math.max(0, startSeconds || 0);
     let shouldPause = paused;
@@ -983,7 +1144,15 @@ function loadUploadedSource(next, startSeconds = 0, paused = true) {
 }
 
 function recoverUploadedPlayback(type) {
-  if (!isUploadedSource() || uploadRecoveryTimer) return;
+  if (playerDismissed || !isUploadedSource() || uploadRecoveryTimer) return;
+  if (room.source.kind === "downloaded") {
+    switchingQuality = false;
+    pendingSeek = null;
+    document.getElementById("player-status").textContent = room.source.available === false
+      ? "This media is no longer available."
+      : "Unable to play this media in this browser.";
+    return;
+  }
   if (uploadRecoveryAttempts >= 3) {
     showToast("Could not play the uploaded video. Try reopening the room.", true);
     return;
@@ -1004,6 +1173,7 @@ function recoverUploadedPlayback(type) {
 }
 
 function restorePlayerState(target, paused) {
+  if (playerDismissed) return;
   suppressPlaybackEvents();
   const duration = playbackDuration();
   const position = Math.max(0, Number(target) || 0);
@@ -1014,32 +1184,58 @@ function restorePlayerState(target, paused) {
     const local = Math.max(0, bounded - streamOffset);
     if (local > 0.25 && video.seekable && video.seekable.length) {
       const end = video.seekable.end(video.seekable.length - 1);
-      if (local <= end) video.currentTime = local;
+      // A live pipe reports 0 to 0; seeking it jumps back to the start.
+      if (end > 1 && local <= end) video.currentTime = local;
     }
   } else {
     video.currentTime = bounded;
   }
   switchingQuality = false;
+  qualityLoadedAt = performance.now();
   if (!paused) {
-    const generation = playerGeneration;
-    video.play().catch(() => {
-      if (room && generation === playerGeneration) {
-        document.getElementById("player-status").textContent = "Press play to stay in sync";
-      }
-    });
+    requestPlay();
   } else {
     video.pause();
   }
   syncChrome();
+  syncResumePrompt();
+}
+
+// Mobile browsers only allow an automatic play() for a few seconds after the
+// user opened the page. Later attempts (after a reload or reconnect) are
+// rejected, so ask for a tap instead of silently staying paused.
+function requestPlay() {
+  const generation = playerGeneration;
+  return video.play().then(() => {
+    resumeNeeded = false;
+    syncResumePrompt();
+  }).catch(() => {
+    if (!room || generation !== playerGeneration || video.ended) return;
+    if (remotePlayback && !remotePlayback.paused) {
+      resumeNeeded = true;
+      syncResumePrompt();
+    }
+  });
+}
+
+function syncResumePrompt() {
+  const prompt = document.getElementById("wr-resume");
+  if (!prompt) return;
+  const show = Boolean(resumeNeeded && room && room.source && !playerDismissed && video.paused
+    && remotePlayback && !remotePlayback.paused);
+  if (!show) resumeNeeded = resumeNeeded && Boolean(room && video.paused);
+  prompt.hidden = !show;
 }
 
 function playCurrent(quality, startSeconds, paused) {
-  if (!room || !room.source) return;
+  if (!room || !room.source || playerDismissed) return;
   if (isUploadedSource()) {
     loadUploadedSource(room, startSeconds, paused);
     return;
   }
   const start = Math.max(0, startSeconds || 0);
+  if (holdLocal) heldPosition = start;
+  video.playbackRate = 1;
   switchingQuality = true;
   beginMediaLoad();
   destroyHls();
@@ -1052,15 +1248,85 @@ function playCurrent(quality, startSeconds, paused) {
     switchingQuality = false;
     return;
   }
-  pendingSeek = useOffset ? start : null;
+  pendingSeek = useOffset || start > 0 ? start : null;
   if (currentItem) video.src = streamUrl(currentItem, quality, useOffset ? start : 0);
   else video.src = linkStreamUrl(quality, useOffset ? start : 0);
+  qualityLoadedAt = performance.now();
   onPlayerMetadata(() => {
     const playback = remotePlayback;
-    const target = playback ? expectedPosition() : start;
+    const target = holdLocal ? start : (playback ? expectedPosition() : start);
     const shouldPause = playback ? Boolean(playback.paused) : paused;
     restorePlayerState(target, shouldPause);
+    checkOriginalPicture();
   });
+}
+
+// Subtitles are drawn separately from the video. If a seek or a failed
+// transcode leaves the picture empty, recover the stream instead of leaving
+// only the subtitle text on screen.
+function checkOriginalPicture() {
+  clearTimeout(pictureTimer);
+  if (!linkPlayback || linkPlayback === "hls" || playerDismissed) return;
+  const generation = playerGeneration;
+  let tries = 0;
+  const check = () => {
+    if (!room || generation !== playerGeneration || playerDismissed || linkPlayback === "hls") return;
+    if (video.videoWidth > 0) return;
+    tries += 1;
+    if (activeQuality === "original") {
+      if ((video.currentTime > 0.5 || tries >= 8) && video.readyState >= 2 && !originalBroken) {
+        fallbackFromOriginal();
+        return;
+      }
+    } else if (video.readyState >= 2 && tries >= 8) {
+      scheduleStreamRetry();
+      return;
+    } else if (tries >= 120) {
+      // The converter may use its full start window, including one retry.
+      scheduleStreamRetry();
+      return;
+    }
+    pictureTimer = setTimeout(check, 500);
+  };
+  pictureTimer = setTimeout(check, 800);
+}
+
+function fallbackQuality() {
+  const lower = lowerQuality("original");
+  return lower === "720" || !lower ? "480" : lower;
+}
+
+function roomFollowPosition() {
+  if (holdLocal) return playbackTime() || heldPosition;
+  if (!remotePlayback) return playbackTime();
+  return expectedPosition();
+}
+
+function rememberLocalPlace() {
+  holdLocal = true;
+  heldPosition = playbackTime() || heldPosition;
+}
+
+function moviePosition() {
+  const duration = playbackDuration();
+  const position = expectedPosition();
+  return duration ? Math.min(position, duration) : position;
+}
+
+function holdIfBehind() {
+  if (!remotePlayback || remotePlayback.paused || holdLocal || video.ended) return;
+  if (playbackTime() > 1 && moviePosition() - playbackTime() > 4) rememberLocalPlace();
+}
+
+function fallbackFromOriginal() {
+  if (!room || !room.source || originalBroken || isUploadedSource() || linkPlayback === "hls") return;
+  originalBroken = true;
+  const paused = remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
+  const next = fallbackQuality();
+  activeQuality = next;
+  renderQualityChoices();
+  document.getElementById("player-status").textContent = qualityLabel();
+  playCurrent(next, roomFollowPosition(), paused);
 }
 
 async function applyQuality(choice, keepTime) {
@@ -1095,30 +1361,57 @@ async function applyQuality(choice, keepTime) {
   playCurrent(next, time, paused);
 }
 
-function seekTo(seconds) {
+function transcodedLink() {
+  return !isUploadedSource() && Boolean(linkPlayback) && linkPlayback !== "hls" && activeQuality !== "original";
+}
+
+// A stream that stops early looks exactly like the movie ending.
+function earlyTranscodeEnd() {
+  if (isUploadedSource() || !video.ended) return false;
+  const duration = knownDuration || libraryDuration || playbackDuration();
+  if (duration > 0) return playbackTime() < duration - 2.5;
+  return Boolean(remotePlayback && !remotePlayback.paused);
+}
+
+function seekTo(seconds, holdStream = false) {
   const duration = playbackDuration();
   const target = Math.max(0, duration ? Math.min(duration, seconds) : seconds);
   if (isUploadedSource()) {
     video.currentTime = target;
     return;
   }
-  if (activeQuality !== "original" && linkPlayback !== "hls") {
-    playCurrent(activeQuality, target, video.paused);
+  if (transcodedLink()) {
+    // This live transcode is not seekable. Setting currentTime jumps back to
+    // the start of the pipe. Hold only a healthy player that is already near
+    // the room time. streamOffset is the pipe start, not the current playhead.
+    const drift = target - playbackTime();
+    if (holdStream && !video.error && !video.ended) {
+      // Keep this pipe while it is opening, paused near the room time, or only
+      // a little behind. Restarting every sync correction starts another
+      // server transcode and the movie stops playing.
+      if (video.readyState < 2 || switchingQuality) return;
+      if (drift >= -0.5 && drift < 12) return;
+    }
+    const paused = remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
+    playCurrent(activeQuality, target, paused);
     return;
   }
   video.currentTime = target;
 }
 
 function noteStall() {
+  holdIfBehind();
   if (isUploadedSource()) return;
   if (qualityMode !== "auto" || switchingQuality || video.paused || linkPlayback === "hls") return;
+  // Right after a quality change the new stream is still filling its buffer.
+  if (performance.now() - qualityLoadedAt < 8000) return;
   stallCount += 1;
   if (stallCount < 2) return;
   stallCount = 0;
   const next = lowerQuality(activeQuality);
   if (!next) return;
   activeQuality = next;
-  playCurrent(next, playbackTime(), false);
+  playCurrent(next, roomFollowPosition(), remotePlayback ? Boolean(remotePlayback.paused) : false);
   renderQualityChoices();
   document.getElementById("player-status").textContent = qualityLabel();
 }
@@ -1129,10 +1422,16 @@ function scheduleAutoRaise() {
   if (qualityMode !== "auto") return;
   autoUpTimer = setTimeout(() => {
     if (qualityMode !== "auto" || video.paused || switchingQuality) return;
+    // Raising restarts the stream, which makes a struggling connection stall
+    // again and flap between qualities. Only raise on a healthy buffer.
+    if (performance.now() - qualityLoadedAt < 60000) return scheduleAutoRaise();
+    const buffered = video.buffered;
+    const ahead = buffered.length ? buffered.end(buffered.length - 1) - video.currentTime : 0;
+    if (ahead < 20) return scheduleAutoRaise();
     const next = higherQuality(activeQuality);
-    if (!next) return;
+    if (!next || (originalBroken && next === "original")) return scheduleAutoRaise();
     activeQuality = next;
-    playCurrent(next, playbackTime(), false);
+    playCurrent(next, roomFollowPosition(), remotePlayback ? Boolean(remotePlayback.paused) : false);
     renderQualityChoices();
     scheduleAutoRaise();
   }, 18000);
@@ -1156,6 +1455,8 @@ function clearPlayerMedia() {
 }
 
 function loadRoomSource(next) {
+  if (playerDismissed) return;
+  if (window.WatchLibrary) WatchLibrary.sourceLoaded(next);
   const source = next && next.source;
   clearPlayerMedia();
   if (!source) {
@@ -1165,7 +1466,11 @@ function loadRoomSource(next) {
   }
   document.getElementById("player-title").textContent = source.title || next.name;
   document.getElementById("player-status").textContent = `${next.memberCount} in ${next.name}`;
-  if (source.kind === "upload") {
+  if (source.kind === "downloaded" && source.available === false) {
+    document.getElementById("player-status").textContent = "This media is no longer available.";
+    return;
+  }
+  if (source.kind === "upload" || source.kind === "downloaded") {
     switchingQuality = true;
     video.pause();
     video.removeAttribute("src");
@@ -1182,6 +1487,7 @@ function loadRoomSource(next) {
     const preferred = subtitleTracks.findIndex((track) => track.preferred);
     if (subtitleTracks.length) selectSubtitle(preferred >= 0 ? preferred : 0);
     loadUploadedSource(next, expectedPosition(), !next.playback || next.playback.paused);
+    if (source.kind === "downloaded" && window.WatchLinkSubtitles) WatchLinkSubtitles.start(next);
     return;
   }
   if (source.kind === "library") {
@@ -1196,7 +1502,7 @@ function loadRoomSource(next) {
       const wanted = pickAutoQuality();
       if (wanted !== "original") {
         activeQuality = wanted;
-        playCurrent(wanted, playbackTime(), video.paused);
+        playCurrent(wanted, roomFollowPosition(), video.paused);
         renderQualityChoices();
       }
     });
@@ -1204,6 +1510,7 @@ function loadRoomSource(next) {
   }
   linkPlayback = source.playback === "hls" ? "hls" : "file";
   renderQualityChoices();
+  if (window.WatchLinkSubtitles) WatchLinkSubtitles.start(next);
   const stream = linkStreamUrl("original", 0);
   switchingQuality = true;
   onPlayerMetadata(() => {
@@ -1259,9 +1566,68 @@ function olderPlayback(playback) {
   );
 }
 
+function canInRoom(action, state = room) {
+  if (!state || !state.defaultPermissions) return true;
+  if (!session) return false;
+  if (state.hostId === session.userId) return true;
+  const me = state.members.find((person) => person.userId === session.userId);
+  return Boolean(me && me.permissions && me.permissions[action]);
+}
+
+function isRoomHost() {
+  return Boolean(room && session && room.hostId === session.userId);
+}
+
+function canControlPlayback() {
+  return canInRoom("playback");
+}
+
+function liveWindowStart() {
+  return Math.max(0, expectedPosition() - LIVE_WINDOW);
+}
+
+function syncLiveEdge() {
+  const button = document.getElementById("live-edge");
+  if (button) button.hidden = true;
+}
+
+function bufferedAhead() {
+  const ranges = video.buffered;
+  if (!ranges.length) return 0;
+  const now = video.currentTime || 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    if (now >= ranges.start(i) - 0.25 && now <= ranges.end(i) + 0.25) return Math.max(0, ranges.end(i) - now);
+  }
+  return 0;
+}
+
+function paintPlace() {
+  const place = document.getElementById("place-label");
+  const buffer = document.getElementById("buffer-label");
+  const show = Boolean(room && room.source && !playerDismissed);
+  if (place) {
+    place.hidden = !show;
+    if (show) place.textContent = `Movie ${formatTime(moviePosition())} · You ${formatTime(playbackTime())}`;
+  }
+  if (buffer) {
+    const ahead = bufferedAhead();
+    buffer.hidden = !show;
+    buffer.textContent = ahead >= 1 ? `Loaded +${Math.floor(ahead)}s` : "Loading ahead";
+  }
+}
+
 async function applyRemotePlayback(force = false) {
-  if (!room || !room.source || !remotePlayback) return;
-  if (force !== true && isOwnPlayback(remotePlayback)) return;
+  if (!room || !room.source || !remotePlayback || playerDismissed) return;
+  if (remotePlayback.action === "seek" && !isOwnPlayback(remotePlayback)) {
+    holdLocal = false;
+    localBehind = false;
+  }
+  if (holdLocal) {
+    if (remotePlayback.paused && !video.paused) video.pause();
+    else if (!remotePlayback.paused && video.paused && !video.ended && !resumeNeeded) await requestPlay();
+    return;
+  }
+  if (force !== true && isOwnPlayback(remotePlayback) && canInRoom("playback")) return;
   if (switchingQuality || seeking) {
     if (force === true) pendingRemoteApply = true;
     return;
@@ -1276,10 +1642,14 @@ async function applyRemotePlayback(force = false) {
   suppressPlaybackEvents();
   try {
     const tolerance = playback.paused && playback.action === "seek" ? 0.15 : 1.5;
-    if (Math.abs(playbackTime() - target) > tolerance) seekTo(target);
+    if (Math.abs(playbackTime() - target) > tolerance) seekTo(target, true);
     if (playback.paused && !video.paused) video.pause();
     if (!playback.paused && video.paused && !video.ended) {
-      try { await video.play(); } catch { /* gesture may be required */ }
+      await requestPlay();
+    }
+    if (playback.paused) {
+      resumeNeeded = false;
+      syncResumePrompt();
     }
   } finally {
     if (room && generation === playerGeneration) suppressPlaybackEvents();
@@ -1287,7 +1657,7 @@ async function applyRemotePlayback(force = false) {
 }
 
 function sendPlayback(position, paused, action = "playback") {
-  if (!room || !room.source) return false;
+  if (!room || !room.source || !canControlPlayback()) return false;
   const safePosition = Math.max(0, Number(position) || 0);
   const message = {
     type: "playback",
@@ -1315,10 +1685,21 @@ function sendPlayback(position, paused, action = "playback") {
 }
 
 function publishPlayback(event) {
-  if (!room || applyingRemote || switchingQuality || !room.source) return;
+  if (event && event.type === "pause" && video.ended && window.WatchLibrary && WatchLibrary.activeQueue()) return;
+  if (!room || playerDismissed || applyingRemote || switchingQuality || !room.source) return;
+  // A pause that the browser or a broken stream caused must not pause the room.
+  if (event && event.type === "pause" && remotePlayback && !remotePlayback.paused
+      && (resumeNeeded || video.error || video.readyState < 3 || document.hidden || !document.hasFocus() || earlyTranscodeEnd())) return;
   if (isUploadedSource() && video.readyState === 0) return;
   if (event && event.type === "seeked" && explicitSeekPublished) {
     explicitSeekPublished = false;
+    return;
+  }
+  // Only the host, or a guest the host allowed, moves the shared clock.
+  if (!canControlPlayback()) return;
+  // A reload that lands far from the room clock must not drag everyone backward.
+  if (remotePlayback && Math.abs(playbackTime() - expectedPosition()) > 3) {
+    applyRemotePlayback(true);
     return;
   }
   sendPlayback(playbackTime(), video.paused, event && event.type === "seeked" ? "seek" : "playback");
@@ -1327,17 +1708,25 @@ function publishPlayback(event) {
 let explicitSeekPublished = false;
 
 function userSeek(seconds) {
-  if (!room || !room.source) return;
+  if (!room || !room.source || !session) return;
+  const host = canControlPlayback();
+  if (!host) {
+    syncChrome();
+    return;
+  }
   const duration = playbackDuration();
-  const target = Math.max(0, duration ? Math.min(duration, Number(seconds) || 0) : Math.max(0, Number(seconds) || 0));
+  let target = Math.max(0, duration ? Math.min(duration, Number(seconds) || 0) : Math.max(0, Number(seconds) || 0));
   const paused = switchingQuality && remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
   const transcoded = !isUploadedSource() && activeQuality !== "original" && linkPlayback !== "hls";
 
   // Publish the requested position before reloading a transcoded stream.
+  holdLocal = false;
+  clearTimeout(streamRetryTimer);
+  streamRetryTimer = null;
   sendPlayback(target, paused, "seek");
   suppressPlaybackEvents();
   if (transcoded) {
-    playCurrent(activeQuality, target, paused);
+    seekTo(target);
   } else if (switchingQuality && video.readyState === 0) {
     // The metadata callback restores the latest playback state.
   } else {
@@ -1347,10 +1736,124 @@ function userSeek(seconds) {
   syncChrome();
 }
 
+async function requestRoomSource(roomId, payload) {
+  if (room && room.id === roomId && !canInRoom("media")) {
+    throw new Error("The host has restricted media changes. Create a new room to play this video.");
+  }
+  const selection = { roomId, payload, version: null };
+  pendingSourceSelections.push(selection);
+  try {
+    const data = await social(`/rooms/${roomId}/source`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    selection.version = data.room ? data.room.sourceVersion : null;
+    // The caller applies the response in the promise continuation.
+    setTimeout(() => removeSourceSelection(selection), 0);
+    return data;
+  } catch (error) {
+    removeSourceSelection(selection);
+    throw error;
+  }
+}
+
+function removeSourceSelection(selection) {
+  const index = pendingSourceSelections.indexOf(selection);
+  if (index >= 0) pendingSourceSelections.splice(index, 1);
+}
+
+function isLocalSourceSelection(next) {
+  return pendingSourceSelections.some((selection) => {
+    if (selection.roomId !== next.id || !next.source) return false;
+    if (selection.version !== null && selection.version !== undefined) {
+      return selection.version === next.sourceVersion;
+    }
+    const source = next.source;
+    const payload = selection.payload;
+    if (payload.itemId) return source.kind === "library" && source.itemId === payload.itemId;
+    if (payload.uploadId) return source.kind === "upload" && source.uploadId === payload.uploadId;
+    if (payload.url) return source.kind === "link";
+    if (payload.queueStart) return true;
+    return false;
+  });
+}
+
+function updateChatMeta() {
+  const value = room ? `${room.memberCount || 1} in ${room.name}` : "Watch together";
+  const meta = document.getElementById("chat-meta");
+  if (meta.textContent !== value) meta.textContent = value;
+}
+
+function syncRoomChat(next, sameRoom) {
+  const incoming = next.messages || [];
+  if (!sameRoom || renderedChatRoom !== next.id || !chatLog.firstChild) {
+    resetChatLog();
+    incoming.forEach((message) => addChat(message, false));
+    renderedChatRoom = next.id;
+    updateChatMeta();
+    return;
+  }
+
+  const rows = Array.from(chatLog.children).filter((node) => node.classList.contains("chat-item"));
+  let desired = incoming.slice();
+  if (rows.length) {
+    if (!incoming.length) {
+      desired = rows.map((row) => row.chatMessage);
+    } else {
+      const lastId = incoming[incoming.length - 1].id;
+      const index = rows.findIndex((row) => row.chatMessage && row.chatMessage.id === lastId);
+      if (index >= 0 && index < rows.length - 1) {
+        // An HTTP response can predate a message already received over the WebSocket.
+        desired = desired.concat(rows.slice(index + 1).map((row) => row.chatMessage));
+      }
+    }
+  }
+
+  const unchanged = desired.length === rows.length
+    && desired.every((message, index) => rows[index].chatSignature === JSON.stringify(message));
+  if (unchanged) {
+    updateChatMeta();
+    return;
+  }
+
+  const existing = new Map();
+  for (const row of rows) {
+    if (row.chatMessage && row.chatMessage.id != null) existing.set(row.chatMessage.id, row);
+  }
+
+  const result = desired.map((message) => {
+    const row = message.id != null ? existing.get(message.id) : null;
+    if (row && row.chatSignature === JSON.stringify(message)) {
+      existing.delete(message.id);
+      return row;
+    }
+    return createChatRow(message);
+  });
+
+  const keep = new Set(result);
+  for (const row of Array.from(chatLog.children)) {
+    if (!keep.has(row)) row.remove();
+  }
+  result.forEach((row, index) => {
+    const current = chatLog.children[index] || null;
+    if (current !== row) chatLog.insertBefore(row, current);
+  });
+  if (!result.length) resetChatLog();
+  pinChat();
+  updateChatMeta();
+}
+
+function pinChat() {
+  const stick = () => { chatLog.scrollTop = chatLog.scrollHeight; };
+  stick();
+  requestAnimationFrame(stick);
+}
+
 async function enterRoom(next, options = {}) {
   if (!next || !session) return;
   if (departedRooms.has(next.id)) return;
   const sameRoom = Boolean(room && room.id === next.id);
+  if (sameRoom && !options.reconnect && next.permissionsVersion < room.permissionsVersion) return;
   if (
     sameRoom
     && typeof room.sourceVersion === "number"
@@ -1358,39 +1861,91 @@ async function enterRoom(next, options = {}) {
     && next.sourceVersion < room.sourceVersion
   ) return;
 
+  if (sameRoom && room.queue && (!next.queue || next.queue.version < room.queue.version)) {
+    next = { ...next, queue: room.queue };
+  }
   const sourceKey = JSON.stringify((room && room.source) || null);
   const nextKey = JSON.stringify(next.source || null);
   const versioned = sameRoom && typeof room.sourceVersion === "number" && typeof next.sourceVersion === "number";
-  const changed = !sameRoom || (versioned ? room.sourceVersion !== next.sourceVersion : sourceKey !== nextKey);
+  const changed = !sameRoom || enteredRoomId !== next.id || (versioned ? room.sourceVersion !== next.sourceVersion : sourceKey !== nextKey);
   if (changed && room) saveWatchHistory(true);
   if (room && !sameRoom) {
+    abortLocalUpload();
     stopVoice();
     clearPlayerMedia();
+    document.getElementById("chat-float").replaceChildren();
+    document.getElementById("chat-text").value = "";
   }
+
+  const firstEntry = enteredRoomId !== next.id;
+  const localSelection = changed && isLocalSourceSelection(next);
+  const browsing = screenName === "home" || screenName === "profile" || screenName === "person";
+  const openFull = firstEntry || !sameRoom || localSelection || screens.player.classList.contains("watching")
+    || (!browsing && !options.reconnect && changed);
+  const resumeDismissed = playerDismissed && openFull && (localSelection || firstEntry || !sameRoom);
 
   const stalePlayback = sameRoom && !changed && olderPlayback(next.playback);
   const previous = remotePlayback;
+  const lostPlayback = sameRoom && canInRoom("playback") && !canInRoom("playback", next);
+  const mediaChanged = sameRoom && canInRoom("media") !== canInRoom("media", next);
+  const lostVoice = sameRoom && canInRoom("voice") && !canInRoom("voice", next);
   room = next;
+  enteredRoomId = next.id;
+  if (lostVoice) stopVoice(false);
+  if (lostPlayback) {
+    seeking = false;
+    explicitSeekPublished = false;
+  }
+  if (mediaChanged) {
+    if (!canInRoom("media")) abortLocalUpload();
+    renderSubtitleMenu();
+  }
+  for (const [userId] of peers) {
+    const peer = next.members.find((person) => person.userId === userId);
+    if (!peer || peer.permissions?.voice === false) closePeer(userId);
+  }
+  if (!sameRoom) renderRooms(rooms);
   if (!stalePlayback) {
     const unchanged = sameRoom && !changed && previous && next.playback
       && typeof previous.version === "number"
       && previous.version === next.playback.version
       && !options.reconnect;
-    if (!unchanged) rememberPlayback(next.playback);
+    if (!unchanged || lostPlayback) rememberPlayback(next.playback);
   }
-  resetChatLog();
-  (next.messages || []).forEach((message) => addChat(message, false));
-  document.getElementById("chat").hidden = false;
-  document.getElementById("source-link").value = next.source && next.source.kind === "link" ? next.source.url : "";
-  renderUploadStatus(next.upload || null);
+  syncRoomChat(next, sameRoom && !firstEntry);
+  if (!sameRoom || firstEntry) {
+    const chat = document.getElementById("chat");
+    if (chat.hidden) chat.hidden = false;
+  }
+  if (changed || firstEntry) {
+    const link = document.getElementById("source-link");
+    const value = next.source && next.source.kind === "link" ? next.source.url : "";
+    if (link.value !== value) link.value = value;
+  }
+  const uploadKey = JSON.stringify([next.id, next.upload || null]);
+  if (mediaChanged || uploadKey !== renderedUploadKey) {
+    renderedUploadKey = uploadKey;
+    renderUploadStatus(next.upload || null);
+  }
   paintContinue();
-  if (changed || screens.player.classList.contains("watching")) show("player");
-  if (changed) {
+
+  if (!sameRoom || firstEntry) playerDismissed = false;
+  if (resumeDismissed) playerDismissed = false;
+
+  if (openFull) {
+    if (changed || firstEntry || screens.player.classList.contains("watching")) show("player");
+  }
+  if (changed || resumeDismissed) {
     explicitSeekPublished = false;
-    loadRoomSource(next);
+    if (!playerDismissed) loadRoomSource(next);
+    else {
+      document.getElementById("player-title").textContent = next.source ? next.source.title || next.name : next.name;
+    }
+  } else if (playerDismissed) {
+    document.getElementById("player-status").textContent = `${next.memberCount} in ${next.name}`;
   } else {
     document.getElementById("player-status").textContent = `${next.memberCount} in ${next.name}`;
-    if (options.reconnect) {
+    if (options.reconnect || lostPlayback) {
       await applyRemotePlayback(true);
     } else if (!stalePlayback && next.playback && previous
       && typeof next.playback.version === "number"
@@ -1398,13 +1953,22 @@ async function enterRoom(next, options = {}) {
       await applyRemotePlayback();
     }
   }
-  sendSocket({ type: "watch", title: (next.source && next.source.title) || next.name });
+  syncPlaybackAccess();
+  if (window.WatchRoomUI) WatchRoomUI.render();
+  if (window.WatchMiniPlayer) WatchMiniPlayer.sync();
+  if (window.WatchLibrary) WatchLibrary.roomChanged();
+  const watchTitle = (next.source && next.source.title) || next.name;
+  const watchKey = JSON.stringify([next.id, watchTitle]);
+  if (options.reconnect || watchKey !== renderedWatchKey) {
+    if (sendSocket({ type: "watch", title: watchTitle })) renderedWatchKey = watchKey;
+  }
 }
 
 async function joinRoom(roomId) {
   const data = await social(`/rooms/${roomId}/join`, { method: "POST", body: "{}" });
   departedRooms.delete(roomId);
   await enterRoom(data.room);
+  if (room && room.id === roomId && screenName !== "player") show("player");
 }
 
 async function playLibraryItem(item) {
@@ -1415,11 +1979,29 @@ async function playLibraryItem(item) {
     });
     room = created.room;
   }
-  const data = await social(`/rooms/${room.id}/source`, {
-    method: "POST",
-    body: JSON.stringify({ itemId: item.Id, title: item.Name }),
-  });
+  const data = await requestRoomSource(room.id, { itemId: item.Id, title: item.Name });
   await enterRoom(data.room);
+}
+
+async function selectRoomUpload(uploadId) {
+  if (!room) return;
+  const roomId = room.id;
+  const data = await requestRoomSource(roomId, { uploadId });
+  if (room && room.id === roomId) await enterRoom(data.room);
+}
+
+function dismissMiniPlayer() {
+  if (!room || !room.source || playerDismissed) return;
+  saveWatchHistory(true);
+  playerDismissed = true;
+  pendingRemoteApply = false;
+  explicitSeekPublished = false;
+  seeking = false;
+  clearPlayerMedia();
+  closePlayerMenus();
+  clearTimeout(chromeTimer);
+  syncChrome();
+  if (window.WatchMiniPlayer) WatchMiniPlayer.sync();
 }
 
 function releaseCurrentRoom(notifyVoice = true) {
@@ -1429,6 +2011,11 @@ function releaseCurrentRoom(notifyVoice = true) {
   }
   abortLocalUpload();
   room = null;
+  playerDismissed = false;
+  enteredRoomId = null;
+  renderedChatRoom = null;
+  renderedUploadKey = null;
+  renderedWatchKey = null;
   remotePlayback = null;
   pendingRemoteApply = false;
   explicitSeekPublished = false;
@@ -1439,6 +2026,9 @@ function releaseCurrentRoom(notifyVoice = true) {
   clearTimeout(chromeTimer);
   closePlayerMenus();
   chatLog.innerHTML = "";
+  document.getElementById("chat-float").replaceChildren();
+  document.getElementById("chat-text").value = "";
+  clearReply();
   document.getElementById("chat").hidden = true;
   document.getElementById("player-title").textContent = "";
   document.getElementById("player-status").textContent = "";
@@ -1447,6 +2037,9 @@ function releaseCurrentRoom(notifyVoice = true) {
     setFullscreen(false).catch(() => {});
   }
   syncChrome();
+  if (window.WatchRoomUI) WatchRoomUI.render();
+  if (window.WatchMiniPlayer) WatchMiniPlayer.sync();
+  if (window.WatchLibrary) WatchLibrary.roomChanged();
 }
 
 async function leaveCurrentRoom() {
@@ -1460,6 +2053,12 @@ async function leaveCurrentRoom() {
   }
   if (room) return;
   sendSocket({ type: "watch", title: "" });
+  if (session && session.guest) {
+    const guestRoom = session.roomId || sharedRoomId();
+    logout(false);
+    showGuestGate(guestRoom);
+    return;
+  }
   show("home");
   await loadHome();
 }
@@ -1468,7 +2067,9 @@ function startPolling() {
   stopPolling();
   pollTimer = setInterval(async () => {
     try {
-      if (room && !screens.player.hidden) await applyRemotePlayback();
+      if (room && !playerDismissed && (!screens.player.hidden || (window.WatchMiniPlayer && WatchMiniPlayer.isMinimized()))) {
+        await applyRemotePlayback();
+      }
     } catch {
       // Keep the current screen if a poll fails.
     }
@@ -1502,10 +2103,10 @@ function showChatFloat(message) {
   }, 4200);
 }
 
-function addChat(message, announce) {
-  const empty = document.getElementById("chat-empty");
-  if (empty) empty.remove();
+function createChatRow(message) {
   const row = document.createElement("article");
+  row.chatMessage = message;
+  row.chatSignature = JSON.stringify(message);
   row.className = "chat-item" + (message.userId === session.userId ? " mine" : "");
   const img = document.createElement("img");
   const mark = document.createElement("span");
@@ -1524,10 +2125,159 @@ function addChat(message, announce) {
   body.querySelector("p").textContent = message.text;
   body.querySelector("p").dir = "auto";
   body.querySelector("strong").dir = "auto";
+  if (message.reply && message.reply.id) {
+    const quote = document.createElement("button");
+    quote.type = "button";
+    quote.className = "chat-quote";
+    quote.innerHTML = "<strong></strong><span></span>";
+    quote.querySelector("strong").textContent = message.reply.name || "Message";
+    quote.querySelector("span").textContent = message.reply.text || "";
+    quote.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const target = [...chatLog.querySelectorAll(".chat-item")].find((item) => item.chatMessage && String(item.chatMessage.id) === String(message.reply.id));
+      if (target) target.scrollIntoView({ block: "center" });
+    });
+    body.insertBefore(quote, body.querySelector("p"));
+  }
+  const reacts = document.createElement("div");
+  reacts.className = "chat-reacts";
+  paintReactions(reacts, message);
+  body.appendChild(reacts);
   row.append(img.hidden ? mark : img, body);
+  if (canInRoom("chat")) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "chat-more";
+    more.textContent = "☺";
+    more.setAttribute("aria-label", "React or reply");
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const box = more.getBoundingClientRect();
+      openChatMenu(message, box.left, box.top);
+    });
+    row.appendChild(more);
+  }
+  bindChatActions(row, message);
+  return row;
+}
+
+const CHAT_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
+let chatMenu = null;
+
+function closeChatMenu() {
+  if (chatMenu) chatMenu.remove();
+  chatMenu = null;
+}
+
+function openChatMenu(message, x, y) {
+  if (!canInRoom("chat") || !room || !message) return;
+  closeChatMenu();
+  const menu = document.createElement("div");
+  menu.className = "chat-menu";
+  for (const emoji of CHAT_EMOJIS) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = emoji;
+    button.setAttribute("aria-label", `React ${emoji}`);
+    button.addEventListener("click", () => {
+      sendSocket({ type: "react", roomId: room.id, messageId: String(message.id), emoji });
+      closeChatMenu();
+    });
+    menu.appendChild(button);
+  }
+  const reply = document.createElement("button");
+  reply.type = "button";
+  reply.className = "chat-menu-reply";
+  reply.textContent = "Reply";
+  reply.addEventListener("click", () => {
+    startReply(message);
+    closeChatMenu();
+  });
+  menu.appendChild(reply);
+  document.body.appendChild(menu);
+  const box = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - box.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y - box.height - 8, window.innerHeight - box.height - 8))}px`;
+  chatMenu = menu;
+}
+
+function bindChatActions(row, message) {
+  let timer = null;
+  let startX = 0;
+  let startY = 0;
+  row.addEventListener("contextmenu", (event) => {
+    if (!canInRoom("chat")) return;
+    event.preventDefault();
+    openChatMenu(message, event.clientX, event.clientY);
+  });
+  row.addEventListener("pointerdown", (event) => {
+    if (!canInRoom("chat") || event.pointerType !== "touch") return;
+    startX = event.clientX;
+    startY = event.clientY;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      openChatMenu(message, event.clientX, event.clientY);
+    }, 420);
+  });
+  row.addEventListener("pointermove", (event) => {
+    if (Math.abs(event.clientX - startX) > 12 || Math.abs(event.clientY - startY) > 12) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+  const finish = (event) => {
+    clearTimeout(timer);
+    timer = null;
+    if (event.pointerType === "touch" && event.clientX - startX > 56 && Math.abs(event.clientY - startY) < 36) {
+      startReply(message);
+    }
+  };
+  row.addEventListener("pointerup", finish);
+  row.addEventListener("pointercancel", () => {
+    clearTimeout(timer);
+    timer = null;
+  });
+}
+
+function paintReactions(box, message) {
+  const reactions = message.reactions || {};
+  box.replaceChildren();
+  for (const emoji of CHAT_EMOJIS) {
+    const people = reactions[emoji] || [];
+    if (!people.length) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chat-react" + (people.includes(session.userId) ? " is-mine" : "");
+    button.textContent = `${emoji} ${people.length}`;
+    button.disabled = !canInRoom("chat");
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!canInRoom("chat")) return;
+      sendSocket({ type: "react", roomId: room.id, messageId: String(message.id), emoji });
+    });
+    box.appendChild(button);
+  }
+  box.hidden = !box.children.length;
+}
+
+function applyReaction(messageId, reactions) {
+  for (const row of chatLog.querySelectorAll(".chat-item")) {
+    if (!row.chatMessage || String(row.chatMessage.id) !== String(messageId)) continue;
+    row.chatMessage = { ...row.chatMessage, reactions };
+    row.chatSignature = JSON.stringify(row.chatMessage);
+    const box = row.querySelector(".chat-reacts");
+    if (box) paintReactions(box, row.chatMessage);
+  }
+}
+
+function addChat(message, announce) {
+  const empty = document.getElementById("chat-empty");
+  if (empty) empty.remove();
+  const row = createChatRow(message);
   chatLog.appendChild(row);
-  chatLog.scrollTop = chatLog.scrollHeight;
-  document.getElementById("chat-meta").textContent = room ? `${room.memberCount || 1} in ${room.name}` : "Watch together";
+  pinChat();
+  updateChatMeta();
   if (announce && message.userId !== session.userId) {
     const chatClosed = document.getElementById("chat").hidden;
     const watching = !screens.player.hidden;
@@ -1555,8 +2305,10 @@ function setChatOpen(open) {
   document.getElementById("fs-chat").classList.toggle("active", open && screens.player.classList.contains("is-fullscreen"));
   if (open) {
     setUnread(0);
+    pinChat();
     if (screens.player.classList.contains("is-fullscreen")) revealChrome();
   }
+  if (window.WatchRoomUI) WatchRoomUI.chatChanged(open);
 }
 
 let nativeFullscreen = false;
@@ -1578,6 +2330,7 @@ async function enterNativeFullscreen(player) {
   try {
     if (request) await request.call(player);
     else if (requestRoot) await requestRoot.call(root);
+    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
   } catch {
     try {
       if (requestRoot) await requestRoot.call(root);
@@ -1585,7 +2338,7 @@ async function enterNativeFullscreen(player) {
       // CSS fullscreen still covers the page when the browser refuses the API.
     }
   }
-  nativeFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  nativeFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement || video.webkitDisplayingFullscreen);
 }
 
 async function setFullscreen(on) {
@@ -1603,14 +2356,13 @@ async function setFullscreen(on) {
     document.getElementById("settings-menu").hidden = true;
     if (window.WatchApp && WatchApp.setLandscape) WatchApp.setLandscape(true);
     const portrait = window.innerHeight > window.innerWidth;
-    if (!isPhone() || !portrait) await enterNativeFullscreen(player);
+    // Ask for real fullscreen on phones too. The rotated layout is only a
+    // fallback when the browser refuses the fullscreen API.
+    await enterNativeFullscreen(player);
     try {
       if (screen.orientation && screen.orientation.lock) await screen.orientation.lock("landscape");
     } catch {
       // Some mobile browsers only allow this after a rotate, so the layout fallback still runs.
-    }
-    if (isPhone() && window.innerHeight <= window.innerWidth && !document.fullscreenElement) {
-      await enterNativeFullscreen(player);
     }
     syncLandscapeFallback();
     revealChrome();
@@ -1642,13 +2394,9 @@ function syncLandscapeFallback() {
   const player = screens.player;
   const box = viewportBox();
   const portrait = box.height > box.width;
-  const force = player.classList.contains("is-fullscreen") && isPhone() && portrait;
+  const native = Boolean(document.fullscreenElement || document.webkitFullscreenElement || video.webkitDisplayingFullscreen);
+  const force = player.classList.contains("is-fullscreen") && isPhone() && portrait && !native;
   player.classList.toggle("force-landscape", force);
-  if (force && (document.fullscreenElement || document.webkitFullscreenElement)) {
-    const exit = document.exitFullscreen || document.webkitExitFullscreen;
-    if (exit) Promise.resolve(exit.call(document)).catch(() => {});
-    nativeFullscreen = false;
-  }
   if (force) {
     player.style.width = `${box.height}px`;
     player.style.height = `${box.width}px`;
@@ -1698,7 +2446,10 @@ function revealChrome() {
   screens.player.classList.remove("chrome-hidden");
   clearTimeout(chromeTimer);
   chromeTimer = setTimeout(() => {
-    if (!video.paused && !video.ended && screens.player.classList.contains("watching") && !screens.player.classList.contains("chat-open")) {
+    const focused = document.activeElement;
+    const keyboardFocus = focused && screens.player.querySelector(".video-shell").contains(focused) && focused.matches(":focus-visible");
+    if (!video.paused && !video.ended && screens.player.classList.contains("watching") && !screens.player.classList.contains("chat-open")
+        && !menusOpen() && !seeking && !keyboardFocus) {
       screens.player.classList.add("chrome-hidden");
     }
   }, 2800);
@@ -1706,7 +2457,7 @@ function revealChrome() {
 
 function paintSeek(seek, ratio) {
   const pct = Math.max(0, Math.min(100, ratio * 100));
-  seek.style.background = `linear-gradient(to right, #f08a24 ${pct}%, rgba(255, 255, 255, 0.28) ${pct}%)`;
+  seek.style.background = `linear-gradient(to right, #E63946 ${pct}%, rgba(255, 255, 255, 0.28) ${pct}%)`;
 }
 
 function paintVolume() {
@@ -1720,7 +2471,24 @@ function paintVolume() {
   paintSeek(volume, Number(volume.value));
 }
 
+function syncPlaybackAccess() {
+  const playing = !video.paused && !video.ended;
+  // A viewer may still need a local gesture to follow an already playing room.
+  const locked = !canInRoom("playback") && !localBehind && (playing || !remotePlayback || remotePlayback.paused);
+  for (const id of ["play-toggle", "center-play", "mini-play"]) {
+    const control = document.getElementById(id);
+    if (control && control.disabled !== locked) control.disabled = locked;
+  }
+  const seek = document.getElementById("seek");
+  if (seek) seek.disabled = !canControlPlayback();
+  for (const id of ["skip-back", "skip-forward", "next-skip"]) {
+    const control = document.getElementById(id);
+    if (control) control.disabled = !canControlPlayback();
+  }
+}
+
 function syncChrome() {
+  syncPlaybackAccess();
   const playing = !video.paused && !video.ended;
   const play = document.getElementById("play-toggle");
   if (play) {
@@ -1743,8 +2511,48 @@ function syncChrome() {
   if (label) label.textContent = formatTime(playbackTime());
   const total = document.getElementById("time-duration");
   if (total) total.textContent = formatTime(duration);
+  syncLiveEdge();
+  paintPlace();
   paintSubtitle();
   paintStatus();
+  if (window.WatchRoomUI) WatchRoomUI.renderPlayback();
+  renderHostViews();
+}
+
+function renderHostViews() {
+  const box = document.getElementById("host-views");
+  if (!box) return;
+  const show = Boolean(isRoomHost() && room && room.source && !playerDismissed);
+  box.hidden = !show;
+  if (!show) {
+    box.replaceChildren();
+    return;
+  }
+  const views = Array.isArray(room.views) ? room.views : [];
+  const roomTime = expectedPosition();
+  box.replaceChildren(...views.map((view) => {
+    const chip = document.createElement("div");
+    chip.className = "host-view";
+    const name = document.createElement("strong");
+    name.textContent = view.userId === session.userId ? "You" : (view.name || "Viewer");
+    const time = document.createElement("span");
+    const position = view.userId === session.userId ? playbackTime() : view.position;
+    const known = typeof position === "number";
+    time.textContent = known ? formatTime(position) : "--:--";
+    if (known && Math.abs(position - roomTime) > 3) chip.classList.add("is-behind");
+    chip.append(name, time);
+    return chip;
+  }));
+}
+
+function reportViewerProgress() {
+  if (!room || !room.source || playerDismissed || !session) return;
+  sendSocket({
+    type: "progress",
+    roomId: room.id,
+    position: playbackTime(),
+    paused: video.paused,
+  });
 }
 
 function connectSocket() {
@@ -1764,6 +2572,10 @@ function connectSocket() {
       renderRooms(data.rooms || []);
       if (data.friends) renderFriends(data.friends);
       if (data.room) {
+        if (room && room.id === data.room.id && playbackTime() > 1) {
+          rememberLocalPlace();
+          holdIfBehind();
+        }
         await enterRoom(data.room, { reconnect: true });
       } else if (room) {
         releaseCurrentRoom(false);
@@ -1773,6 +2585,7 @@ function connectSocket() {
     if (data.type === "presence" || data.type === "voice") {
       renderPeople(data.people || []);
       loadFriends().catch(() => {});
+      reconcileAccountRoom(data.people || []);
     }
     if (data.type === "friends") {
       const before = (friendsState.incoming || []).length;
@@ -1780,7 +2593,12 @@ function connectSocket() {
       if ((data.incoming || []).length > before) showToast("New friend request", false);
     }
     if (data.type === "rooms") renderRooms(data.rooms || []);
+    if (data.type === "library-changed" && window.WatchLibrary) WatchLibrary.libraryChanged();
+    if (data.type === "subtitle-added" && window.WatchLinkSubtitles) WatchLinkSubtitles.received(data);
     if (data.type === "room" && room && data.room && data.room.id === room.id) await enterRoom(data.room);
+    if (data.type === "downloaded-media" && room && data.roomId === room.id) {
+      window.dispatchEvent(new CustomEvent("watch-downloaded-media"));
+    }
     if (data.type === "upload" && room && data.roomId === room.id) {
       room.upload = data.upload;
       renderUploadStatus(data.upload);
@@ -1789,9 +2607,13 @@ function connectSocket() {
       if (data.roomId) departedRooms.add(data.roomId);
       if (room && data.roomId === room.id) {
         releaseCurrentRoom();
-        showToast("This room was closed", false);
+        showToast(data.reason === "access" ? "You no longer have access to this room" : "This room was closed", false);
         show("home");
       }
+    }
+    if (data.type === "views" && room && data.roomId === room.id) {
+      room.views = data.views || [];
+      renderHostViews();
     }
     if (data.type === "playback" && room && data.roomId === room.id) {
       const playback = data.playback;
@@ -1806,6 +2628,7 @@ function connectSocket() {
         return;
       }
       rememberPlayback(playback);
+      syncPlaybackAccess();
       if (isOwnPlayback(playback)) {
         const mismatch = Boolean(playback.paused) !== Boolean(video.paused)
           || Math.abs(playbackTime() - expectedPosition()) > 1.5;
@@ -1814,12 +2637,20 @@ function connectSocket() {
         await applyRemotePlayback();
       }
     }
-    if (data.type === "chat") addChat(data.message, true);
-    if (data.type === "signal") await onSignal(data.from, data.data);
+    if (data.type === "chat" && room && (!data.roomId || data.roomId === room.id)) addChat(data.message, true);
+    if (data.type === "reaction" && room && data.roomId === room.id) applyReaction(data.messageId, data.reactions || {});
+    if (data.type === "permission-denied" && room && data.roomId === room.id) {
+      if (data.action === "voice") stopVoice(false);
+      if (data.action === "playback") await applyRemotePlayback(true);
+      showToast("The host has restricted this action.", !screens.player.hidden);
+    }
+    if (data.type === "signal" && room && (!data.roomId || data.roomId === room.id) && canInRoom("voice")) {
+      await onSignal(data.from, data.data);
+    }
     if (data.type === "voice" && data.joined && voiceStream && data.userId !== session.userId && room && data.roomId === room.id) {
       await callPeer(data.userId);
     }
-    if (data.type === "voice" && !data.joined) closePeer(data.userId);
+    if (data.type === "voice" && !data.joined && room && data.roomId === room.id) closePeer(data.userId);
   });
   connection.addEventListener("close", () => {
     if (socket !== connection) return;
@@ -1836,11 +2667,12 @@ function sendSocket(payload) {
     socket.send(JSON.stringify(payload));
     return true;
   }
-  if (session) connectSocket();
+  if (session && !(socket && socket.readyState === WebSocket.CONNECTING)) connectSocket();
   return false;
 }
 
 async function startVoice() {
+  if (!canInRoom("voice")) return;
   if (!room) {
     showToast("Join a room before starting voice", true);
     return;
@@ -1848,7 +2680,7 @@ async function startVoice() {
   const generation = ++voiceGeneration;
   const roomId = room.id;
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-  if (generation !== voiceGeneration || !room || room.id !== roomId) {
+  if (generation !== voiceGeneration || !room || room.id !== roomId || !canInRoom("voice")) {
     stream.getTracks().forEach((track) => track.stop());
     return;
   }
@@ -1856,10 +2688,11 @@ async function startVoice() {
   voiceMuted = false;
   document.getElementById("voice-box").hidden = false;
   document.getElementById("voice-status").textContent = "Voice connected";
-  document.getElementById("voice-toggle").textContent = "Leave";
+  document.getElementById("voice-toggle").textContent = "Leave voice";
+  if (window.WatchRoomUI) WatchRoomUI.renderVoice();
   document.getElementById("fs-voice").classList.add("active");
   document.getElementById("fs-voice").setAttribute("aria-label", "Leave voice");
-  sendSocket({ type: "voice", joined: true });
+  sendSocket({ type: "voice", roomId, joined: true });
 }
 
 function stopVoice(notify = true) {
@@ -1873,18 +2706,20 @@ function stopVoice(notify = true) {
     remoteAudio.srcObject = null;
   }
   document.getElementById("voice-box").hidden = true;
-  document.getElementById("voice-toggle").textContent = "Voice";
+  document.getElementById("voice-toggle").textContent = "Join voice";
+  if (window.WatchRoomUI) WatchRoomUI.renderVoice();
   document.getElementById("fs-voice").classList.remove("active");
   document.getElementById("fs-voice").setAttribute("aria-label", "Voice");
-  if (notify !== false) sendSocket({ type: "voice", joined: false });
+  if (notify !== false && room) sendSocket({ type: "voice", roomId: room.id, joined: false });
 }
 
 function peerConnection(userId) {
   if (peers.has(userId)) return peers.get(userId);
+  const roomId = room.id;
   const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
   voiceStream.getTracks().forEach((track) => pc.addTrack(track, voiceStream));
   pc.onicecandidate = (event) => {
-    if (event.candidate) sendSocket({ type: "signal", to: userId, data: { candidate: event.candidate } });
+    if (event.candidate) sendSocket({ type: "signal", roomId, to: userId, data: { candidate: event.candidate } });
   };
   pc.ontrack = (event) => {
     document.getElementById("remote-audio").srcObject = event.streams[0];
@@ -1894,21 +2729,23 @@ function peerConnection(userId) {
 }
 
 async function callPeer(userId) {
+  const roomId = room.id;
   const pc = peerConnection(userId);
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  sendSocket({ type: "signal", to: userId, data: { sdp: pc.localDescription } });
+  sendSocket({ type: "signal", roomId, to: userId, data: { sdp: pc.localDescription } });
 }
 
 async function onSignal(from, data) {
   if (!voiceStream || !data) return;
+  const roomId = room.id;
   const pc = peerConnection(from);
   if (data.sdp) {
     await pc.setRemoteDescription(data.sdp);
     if (data.sdp.type === "offer") {
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      sendSocket({ type: "signal", to: from, data: { sdp: pc.localDescription } });
+      sendSocket({ type: "signal", roomId, to: from, data: { sdp: pc.localDescription } });
     }
   } else if (data.candidate) {
     try { await pc.addIceCandidate(data.candidate); } catch { /* late candidate */ }
@@ -1955,6 +2792,7 @@ function logout(showLogin = true) {
   currentItem = null;
   room = null;
   resetBrowseState();
+  if (window.WatchLibrary) WatchLibrary.reset();
   if (showLogin) show("login");
 }
 
@@ -2062,7 +2900,7 @@ document.getElementById("profile-edit-toggle").addEventListener("click", () => {
   form.hidden = !form.hidden;
 });
 
-document.getElementById("person-back").addEventListener("click", () => show(personReturn));
+document.getElementById("person-back").addEventListener("click", () => show(personReturn === "player" && !room ? "home" : personReturn));
 
 document.getElementById("friend-add-toggle").addEventListener("click", () => {
   const form = document.getElementById("friend-form");
@@ -2087,7 +2925,7 @@ document.getElementById("friend-form").addEventListener("submit", async (event) 
   }
 });
 
-document.getElementById("profile-back").addEventListener("click", () => show(profileReturn));
+document.getElementById("profile-back").addEventListener("click", () => show(profileReturn === "player" && !room ? "home" : profileReturn));
 document.getElementById("profile-logout").addEventListener("click", () => logout(true));
 document.getElementById("tab-me").addEventListener("click", () => document.getElementById("open-profile").click());
 document.getElementById("continue").addEventListener("click", () => show("player"));
@@ -2159,6 +2997,9 @@ document.getElementById("room-form").addEventListener("submit", async (event) =>
         throw new Error("Upload an MP4, MKV, AVI, MOV, or WebM video.");
       }
     }
+    const schedule = (type === "library" || type === "link") && document.getElementById("w-create-schedule-on").checked
+      ? { startAt: wReadStart(document.getElementById("w-create-start")), repeat: document.getElementById("w-create-repeat").value }
+      : null;
     browseRoomSubmitting = true;
     submit.disabled = true;
     submit.textContent = "Creating…";
@@ -2167,6 +3008,9 @@ document.getElementById("room-form").addEventListener("submit", async (event) =>
       body: JSON.stringify({
         name: document.getElementById("room-name").value.trim(),
         url: type === "link" ? document.getElementById("room-link").value.trim() : "",
+        private: document.getElementById("w-create-private-on").checked,
+        allowed: document.getElementById("w-create-private-on").checked ? wAllowedNames() : [],
+        ...(schedule && type === "link" ? schedule : {}),
       }),
     });
     let next = data.room;
@@ -2180,6 +3024,18 @@ document.getElementById("room-form").addEventListener("submit", async (event) =>
         next = changed.room;
       } catch (error) {
         mediaError = `Room created, but the video could not be added. ${error.message}`;
+      }
+      if (schedule && !mediaError) {
+        try {
+          const duration = wItemDuration(selected);
+          const scheduled = await social(`/rooms/${next.id}/schedule`, {
+            method: "POST",
+            body: JSON.stringify({ ...schedule, ...(duration > 0 ? { duration } : {}) }),
+          });
+          next = scheduled.room;
+        } catch (error) {
+          mediaError = `Room created, but playback could not be scheduled. ${error.message}`;
+        }
       }
     }
     document.getElementById("room-form").reset();
@@ -2218,7 +3074,7 @@ function renderUploadStatus(upload) {
   status.classList.remove("upload-failed");
   progress.hidden = true;
   cancel.hidden = true;
-  button.disabled = !room || Boolean(localUpload) || uploadBusy(upload);
+  button.disabled = !room || !canInRoom("media") || Boolean(localUpload) || uploadBusy(upload);
 
   if (localUpload && room && localUpload.roomId === room.id) {
     status.textContent = `Uploading ${localUpload.name} · ${localUpload.percent}%`;
@@ -2257,8 +3113,9 @@ function renderUploadStatus(upload) {
   } else {
     status.textContent = "";
   }
-  const canCancel = session && (upload.uploadedBy === session.userId || room.hostId === session.userId);
+  const canCancel = session && canInRoom("media") && (upload.uploadedBy === session.userId || room.hostId === session.userId);
   cancel.hidden = !(uploadBusy(upload) && canCancel);
+  if (window.WatchRoomUI) WatchRoomUI.renderPlayback();
 }
 
 function abortLocalUpload() {
@@ -2270,7 +3127,7 @@ function abortLocalUpload() {
 }
 
 async function uploadVideo(file) {
-  if (!room || !file || localUpload) return;
+  if (!room || !file || localUpload || !canInRoom("media")) return;
   const roomId = room.id;
   const extension = file.name.includes(".") ? `.${file.name.split(".").pop().toLowerCase()}` : "";
   const fail = (message) => {
@@ -2375,28 +3232,210 @@ video.addEventListener("error", () => {
   if (!room || !room.source) return;
   if (isUploadedSource() && video.getAttribute("src")) recoverUploadedPlayback("media");
   else if (!isUploadedSource() && video.error) {
+    rememberLocalPlace();
+    holdIfBehind();
     switchingQuality = false;
     pendingSeek = null;
+    if (activeQuality === "original" && !originalBroken && linkPlayback !== "hls" && (room.source.kind === "link")) {
+      fallbackFromOriginal();
+    } else {
+      scheduleStreamRetry();
+    }
   }
 });
+
+let streamRetries = 0;
+let streamRetryTimer = null;
+function scheduleStreamRetry() {
+  if (streamRetryTimer || !room || !room.source || playerDismissed) return;
+  streamRetries += 1;
+  const generation = playerGeneration;
+  const wait = Math.min(8000, 1000 * streamRetries);
+  streamRetryTimer = setTimeout(() => {
+    streamRetryTimer = null;
+    if (!room || !room.source || generation !== playerGeneration || playerDismissed) return;
+    const paused = remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
+    rememberLocalPlace();
+    playCurrent(activeQuality, roomFollowPosition(), paused);
+  }, wait);
+}
 video.addEventListener("playing", () => {
   if (isUploadedSource()) uploadRecoveryAttempts = 0;
+  streamRetries = 0;
+  resumeNeeded = false;
+  syncResumePrompt();
+  checkOriginalPicture();
 });
+
+// Keep following the room when the local player fell behind or stopped:
+// a phone that slept, a tab that lost focus, or a stream that stalled.
+let stuckTime = -1;
+let stuckBuffer = -1;
+let stuckSince = 0;
+function recoverStuckPicture() {
+  if (!linkPlayback || linkPlayback === "hls" || isUploadedSource() || seeking || video.ended) return false;
+  const wantsPlay = remotePlayback ? !remotePlayback.paused : !video.paused;
+  const now = performance.now();
+  const time = playbackTime();
+  const ahead = bufferedAhead();
+  const loading = video.seeking || video.readyState < 3;
+  if ((!wantsPlay && !video.seeking) || time !== stuckTime || ahead > stuckBuffer + 0.1 || !loading) {
+    stuckTime = time;
+    stuckBuffer = ahead;
+    stuckSince = now;
+    return false;
+  }
+  // A transcode may legitimately spend its whole start window opening.
+  const limit = switchingQuality && transcodedLink() ? 60000 : 12000;
+  if (now - stuckSince < limit) return false;
+  stuckSince = now;
+  if (activeQuality === "original" && !originalBroken && streamRetries >= 1) fallbackFromOriginal();
+  else scheduleStreamRetry();
+  return true;
+}
+
+setInterval(() => {
+  if (!room || !room.source || !remotePlayback || playerDismissed || document.hidden) return;
+  if (recoverStuckPicture()) return;
+  if (switchingQuality || seeking || applyingRemote) return;
+  if (!isUploadedSource() && (video.error || (video.ended && earlyTranscodeEnd()))) {
+    if (!remotePlayback.paused) scheduleStreamRetry();
+    return;
+  }
+  if (holdLocal) {
+    video.playbackRate = 1;
+    if (remotePlayback.paused && !video.paused) video.pause();
+    else if (!remotePlayback.paused && video.paused && !resumeNeeded) requestPlay();
+    paintPlace();
+    return;
+  }
+  if (remotePlayback.paused) {
+    video.playbackRate = 1;
+    if (!video.paused && canInRoom("playback") === false) video.pause();
+    return;
+  }
+  if (video.ended) {
+    video.playbackRate = 1;
+    if (earlyTranscodeEnd()) scheduleStreamRetry();
+    return;
+  }
+  holdIfBehind();
+  if (holdLocal) {
+    video.playbackRate = 1;
+    if (video.paused && !resumeNeeded) requestPlay();
+    paintPlace();
+    return;
+  }
+  if (video.paused) {
+    if (!resumeNeeded) applyRemotePlayback(true);
+    return;
+  }
+  const drift = expectedPosition() - playbackTime();
+  if (transcodedLink() && drift > 2 && drift < 12) {
+    video.playbackRate = 1.08;
+    return;
+  }
+  video.playbackRate = 1;
+  // One catch-up reload only after the current transcode has had time to play.
+  if (transcodedLink() && drift > 8 && !video.error && performance.now() - qualityLoadedAt > 45000) {
+    playCurrent(activeQuality, expectedPosition(), false);
+    return;
+  }
+  if (Math.abs(drift) > 3) applyRemotePlayback(true);
+  reportViewerProgress();
+  renderHostViews();
+}, 4000);
+
+setInterval(() => {
+  if (!document.hidden) reportViewerProgress();
+}, 2000);
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && room && room.source && remotePlayback) applyRemotePlayback(true);
+});
+
+document.getElementById("save-link").addEventListener("click", async () => {
+  const status = document.getElementById("save-link-status");
+  const url = document.getElementById("source-link").value.trim();
+  if (!room || !url || !session) return;
+  status.hidden = false;
+  status.textContent = "Saving on the server…";
+  try {
+    const response = await fetch("/downloader/api/downloads", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || !(data.id || data.media_id)) {
+      const detail = data && data.error;
+      throw new Error((typeof detail === "string" ? detail : detail && detail.message)
+        || (data ? "Could not save that link." : "The server downloader is not reachable."));
+    }
+    status.textContent = "Saving on the server. Playback can switch to this copy when it is ready.";
+    pollSavedLink(data.id || data.media_id || "");
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+
+async function pollSavedLink(jobId) {
+  const status = document.getElementById("save-link-status");
+  const roomId = room && room.id;
+  for (let i = 0; i < 1800 && room && room.id === roomId; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    try {
+      const response = await fetch(`/downloader/api/progress?room=${encodeURIComponent(roomId)}`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      const data = await response.json();
+      const items = Array.isArray(data.items) ? data.items : [];
+      const job = items.find((item) => item.id === jobId || item.media_id === jobId);
+      if (!job) continue;
+      const pct = Number.isFinite(Number(job.progress_percent))
+        ? Math.min(100, Math.round(Number(job.progress_percent)))
+        : 0;
+      if (job.status === "failed") {
+        status.textContent = "Could not save that link on the server.";
+        return;
+      }
+      if (job.status === "completed" && job.media_id) {
+        if (canInRoom("media")) {
+          const saved = await social(`/rooms/${encodeURIComponent(roomId)}/downloaded/${encodeURIComponent(job.media_id)}/select`, {
+            method: "POST",
+            body: "{}",
+          });
+          if (saved.room) await enterRoom(saved.room);
+          status.textContent = "Saved on the server and playing from this copy.";
+        } else {
+          status.textContent = "Saved on the server. The host can play this copy from In this room.";
+        }
+        return;
+      }
+      status.textContent = `Saving on the server · ${pct}%`;
+    } catch (error) {
+      status.textContent = error.message || "Could not check the save progress.";
+      return;
+    }
+  }
+}
 
 document.getElementById("source-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const errorBox = document.getElementById("source-error");
   errorBox.hidden = true;
   if (!room) return;
+  const url = document.getElementById("source-link").value.trim();
+  window.dispatchEvent(new CustomEvent("watch-direct-link", { detail: { phase: "processing", url, room: room.id } }));
   try {
-    const data = await social(`/rooms/${room.id}/source`, {
-      method: "POST",
-      body: JSON.stringify({ url: document.getElementById("source-link").value.trim() }),
-    });
+    const data = await requestRoomSource(room.id, { url });
     await enterRoom(data.room);
+    if (window.WatchRoomUI) WatchRoomUI.closeDialog();
+    window.dispatchEvent(new CustomEvent("watch-direct-link", { detail: { phase: "loading", url, room: data.room && data.room.id } }));
   } catch (error) {
     errorBox.hidden = false;
     errorBox.textContent = error.message;
+    window.dispatchEvent(new CustomEvent("watch-direct-link", { detail: { phase: "failed", url, error: error.message } }));
   }
 });
 
@@ -2432,6 +3471,7 @@ function closePlayerMenus() {
   document.getElementById("quality-menu").hidden = true;
   document.getElementById("subs-menu").hidden = true;
   document.getElementById("settings-menu").hidden = true;
+  document.getElementById("wr-settings")?.setAttribute("aria-expanded", "false");
 }
 
 function toggleQualityMenu() {
@@ -2464,10 +3504,21 @@ document.getElementById("settings-menu").addEventListener("click", (event) => {
   const action = event.target.closest("button")?.dataset.playerAction;
   if (!action) return;
   closePlayerMenus();
+  if (action === "close") return;
   if (action === "quality") toggleQualityMenu();
   if (action === "subs") toggleSubtitleMenu();
-  if (action === "chat") setChatOpen(document.getElementById("chat").hidden);
-  if (action === "voice") document.getElementById("voice-toggle").click();
+  const fullscreen = screens.player.classList.contains("is-fullscreen") || Boolean(document.fullscreenElement);
+  if (action === "chat") {
+    if (fullscreen) setChatOpen(document.getElementById("chat").hidden);
+    else {
+      setChatOpen(true);
+      window.WatchRoomUI?.openSocial?.("chat");
+    }
+  }
+  if (action === "voice") {
+    if (fullscreen) document.getElementById("voice-toggle").click();
+    else window.WatchRoomUI?.openSocial?.("voice");
+  }
 });
 document.getElementById("next-skip").addEventListener("click", () => skipBy(10));
 document.getElementById("mute-toggle").addEventListener("click", () => {
@@ -2495,6 +3546,7 @@ document.getElementById("chat-close").addEventListener("click", () => setChatOpe
 
 document.getElementById("chat-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  if (!canInRoom("chat")) return;
   const input = document.getElementById("chat-text");
   const text = input.value.trim();
   if (!text) return;
@@ -2502,12 +3554,38 @@ document.getElementById("chat-form").addEventListener("submit", (event) => {
     showToast("Join a room to chat", !screens.player.hidden);
     return;
   }
-  if (!sendSocket({ type: "chat", text })) {
+  const payload = { type: "chat", roomId: room.id, text };
+  if (replyTarget) payload.replyTo = String(replyTarget.id);
+  if (!sendSocket(payload)) {
     showToast("Chat is reconnecting. Try again.", !screens.player.hidden);
     return;
   }
   input.value = "";
+  clearReply();
 });
+
+let replyTarget = null;
+
+function startReply(message) {
+  if (!canInRoom("chat") || !message) return;
+  replyTarget = message;
+  const bar = document.getElementById("chat-reply");
+  document.getElementById("chat-reply-text").textContent = `Replying to ${message.name}: ${message.text}`;
+  bar.hidden = false;
+  document.getElementById("chat-text").focus();
+}
+
+function clearReply() {
+  replyTarget = null;
+  const bar = document.getElementById("chat-reply");
+  if (bar) bar.hidden = true;
+}
+
+document.getElementById("chat-reply-cancel").addEventListener("click", clearReply);
+document.addEventListener("pointerdown", (event) => {
+  if (chatMenu && !chatMenu.contains(event.target)) closeChatMenu();
+});
+chatLog.addEventListener("scroll", closeChatMenu);
 
 document.getElementById("voice-toggle").addEventListener("click", async () => {
   try {
@@ -2526,6 +3604,7 @@ document.getElementById("voice-mute").addEventListener("click", () => {
   });
   document.getElementById("voice-mute").textContent = voiceMuted ? "Unmute" : "Mute";
   document.getElementById("voice-status").textContent = voiceMuted ? "Microphone muted" : "Voice connected";
+  if (window.WatchRoomUI) WatchRoomUI.renderVoice();
 });
 
 document.getElementById("fullscreen").addEventListener("click", () => {
@@ -2533,7 +3612,18 @@ document.getElementById("fullscreen").addEventListener("click", () => {
 });
 
 async function togglePlay() {
-  if (!room || !room.source) return;
+  if (!room || !room.source || playerDismissed) return;
+  if (!isRoomHost() && localBehind) {
+    try {
+      if (video.paused) await video.play();
+      else video.pause();
+    } catch {
+      revealChrome();
+    }
+    revealChrome();
+    return;
+  }
+  if (!canInRoom("playback")) return applyRemotePlayback(true);
   if (switchingQuality) {
     const paused = remotePlayback ? !remotePlayback.paused : false;
     sendPlayback(expectedPosition(), paused);
@@ -2565,6 +3655,7 @@ function flashSkip(direction) {
 }
 
 function skipBy(seconds) {
+  if (!room || !room.source || !canControlPlayback()) return;
   userSeek(playbackTime() + seconds);
   flashSkip(seconds < 0 ? "back" : "forward");
   revealChrome();
@@ -2582,6 +3673,11 @@ document.querySelector(".video-shell").addEventListener("click", (event) => {
   if (event.target.closest("button, input")) return;
   closePlayerMenus();
   const now = Date.now();
+  if (desktopPointer()) {
+    clearTimeout(desktopClickTimer);
+    desktopClickTimer = setTimeout(togglePlay, 220);
+    return;
+  }
   if (now - lastTap < 280 && !screens.player.classList.contains("force-landscape")) {
     const rect = event.currentTarget.getBoundingClientRect();
     skipBy(event.clientX < rect.left + rect.width / 2 ? -10 : 10);
@@ -2591,11 +3687,55 @@ document.querySelector(".video-shell").addEventListener("click", (event) => {
   lastTap = now;
 });
 
+let desktopClickTimer = null;
+function desktopPointer() {
+  return window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+}
+
+document.querySelector(".video-shell").addEventListener("dblclick", (event) => {
+  if (!desktopPointer() || event.target.closest("button, input")) return;
+  clearTimeout(desktopClickTimer);
+  document.getElementById("fullscreen").click();
+});
+
+document.querySelector(".video-shell").addEventListener("wheel", (event) => {
+  if (!desktopPointer() || !room || !room.source) return;
+  event.preventDefault();
+  video.volume = Math.min(1, Math.max(0, video.volume + (event.deltaY < 0 ? 0.05 : -0.05)));
+  video.muted = video.volume === 0;
+  paintVolume();
+  revealChrome();
+}, { passive: false });
+
+document.addEventListener("keydown", (event) => {
+  if (screens.player.hidden || playerDismissed || !room || !room.source || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.target.closest("input, textarea, select, [contenteditable]")) return;
+  const key = event.key;
+  if (key === " " || key === "k" || key === "K") togglePlay();
+  else if (key === "ArrowLeft") skipBy(event.shiftKey ? -30 : -10);
+  else if (key === "ArrowRight") skipBy(event.shiftKey ? 30 : 10);
+  else if (key === "ArrowUp" || key === "ArrowDown") {
+    video.volume = Math.min(1, Math.max(0, video.volume + (key === "ArrowUp" ? 0.05 : -0.05)));
+    video.muted = video.volume === 0;
+    paintVolume();
+  } else if (key === "m" || key === "M") document.getElementById("mute-toggle").click();
+  else if (key === "f" || key === "F") document.getElementById("fullscreen").click();
+  else if (key === "c" || key === "C") document.getElementById("subs-toggle").click();
+  else return;
+  event.preventDefault();
+  revealChrome();
+});
+
 document.getElementById("seek").addEventListener("input", (event) => {
+  if (!room || !room.source) return;
+  if (!canControlPlayback()) {
+    syncChrome();
+    return;
+  }
   seeking = true;
   const duration = playbackDuration();
-  if (duration && activeQuality === "original") video.currentTime = (Number(event.target.value) / 1000) * duration;
-  else if (duration) {
+  // Seek once on release; scrubbing would open a new stream request per step.
+  if (duration) {
     const label = document.getElementById("time-label");
     if (label) label.textContent = formatTime((Number(event.target.value) / 1000) * duration);
   }
@@ -2609,21 +3749,44 @@ document.getElementById("seek").addEventListener("input", () => {
 
 document.getElementById("seek").addEventListener("change", (event) => {
   seeking = false;
+  if (!canControlPlayback()) {
+    syncChrome();
+    return;
+  }
   const duration = playbackDuration();
   if (duration) userSeek((Number(event.target.value) / 1000) * duration);
   else publishPlayback();
 });
 
 document.getElementById("video").addEventListener("click", revealChrome);
+document.getElementById("wr-resume").addEventListener("click", () => {
+  resumeNeeded = false;
+  syncResumePrompt();
+  requestPlay();
+  revealChrome();
+});
 ["play", "pause", "timeupdate", "loadedmetadata"].forEach((name) => {
   video.addEventListener(name, syncChrome);
 });
 video.addEventListener("pause", revealChrome);
-video.addEventListener("ended", revealChrome);
+video.addEventListener("ended", () => {
+  if (earlyTranscodeEnd() && remotePlayback && !remotePlayback.paused) {
+    scheduleStreamRetry();
+    return;
+  }
+  revealChrome();
+});
 video.addEventListener("waiting", noteStall);
 video.addEventListener("playing", () => {
   stallCount = 0;
   scheduleAutoRaise();
+});
+video.addEventListener("seeked", () => {
+  checkOriginalPicture();
+  syncChrome();
+});
+["seeking", "waiting", "loadstart", "loadeddata", "canplay", "playing", "pause", "error"].forEach((name) => {
+  video.addEventListener(name, paintSubtitle);
 });
 video.addEventListener("loadedmetadata", () => {
   if (video.videoHeight) sourceHeight = sourceHeight || video.videoHeight;
@@ -2635,7 +3798,7 @@ video.addEventListener("loadedmetadata", () => {
     const wanted = pickAutoQuality();
     if (wanted !== activeQuality) {
       activeQuality = wanted;
-      playCurrent(wanted, playbackTime(), video.paused);
+      playCurrent(wanted, roomFollowPosition(), video.paused);
     }
   }
 });
@@ -2675,8 +3838,59 @@ if (window.WatchApp) {
   });
 }
 
+document.getElementById("share-room").addEventListener("click", async () => {
+  if (!room) return;
+  const link = `${location.origin}${location.pathname}?room=${encodeURIComponent(room.id)}`;
+  try {
+    if (navigator.share) await navigator.share({ title: room.name, url: link });
+    else {
+      await navigator.clipboard.writeText(link);
+      showToast("Room link copied", true);
+    }
+  } catch (error) {
+    if (error && error.name === "AbortError") return;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast("Room link copied", true);
+    } catch {
+      showToast(link, true);
+    }
+  }
+});
+
+document.getElementById("guest-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const roomId = event.currentTarget.dataset.roomId || sharedRoomId();
+  const name = document.getElementById("guest-name").value.trim();
+  const errorBox = document.getElementById("guest-error");
+  errorBox.hidden = true;
+  try {
+    const response = await fetch(`${SOCIAL}/guest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId, name }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not join as a guest.");
+    saveSession({ token: data.token, userId: data.userId, name: data.name, guest: true, roomId: data.roomId });
+    await enterApp();
+  } catch (error) {
+    errorBox.textContent = error.message;
+    errorBox.hidden = false;
+  }
+});
+
+const bootRoom = sharedRoomId();
+if (session && session.guest && bootRoom && session.roomId !== bootRoom) saveSession(null);
 if (session) {
-  enterApp().catch(() => logout(true));
+  enterApp().catch(() => {
+    if (session && session.guest) {
+      saveSession(null);
+      showGuestGate(session.roomId || bootRoom);
+    } else logout(true);
+  });
+} else if (bootRoom) {
+  showGuestGate(bootRoom);
 } else {
   show("login");
 }

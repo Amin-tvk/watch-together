@@ -2,12 +2,15 @@
 """Integration tests for session-based playback and retained room uploads."""
 
 import base64
+import http.server
 import json
 import os
 import socket
 import threading
 import time
 import unittest
+import urllib.parse
+from pathlib import Path
 from unittest import mock
 
 from test_local_media import UploadTests, wait_for
@@ -92,7 +95,13 @@ class PlaybackSyncTests(UploadTests):
         async def cancel():
             for user in ("a", "b", "c"):
                 self.social.cancel_leave(user)
+            if self.social.library:
+                self.social.library.db.close()
+                self.social.library = None
         self.call(cancel())
+        for room_id in list(self.social.rooms):
+            if room_id not in (self.room, self.other):
+                self.social.rooms.pop(room_id, None)
         super().tearDown()
 
     def connect(self, token="token-a", session=None):
@@ -109,6 +118,167 @@ class PlaybackSyncTests(UploadTests):
 
     def select(self, item="library-test", token="token-a"):
         return self.api("source", {"itemId": item, "title": item}, token=token)
+
+    def test_private_room_access(self):
+        status, _, body = self.request(
+            "POST", "/rooms", token="token-a",
+            json_body={"name": "Private night", "private": True, "allowed": ["b"]},
+        )
+        self.assertEqual(status, 201, body)
+        created = json.loads(body)["room"]
+        room_id = created["id"]
+        self.assertTrue(created["private"])
+
+        status, _, body = self.request("GET", "/rooms", token="token-c")
+        self.assertEqual(status, 200)
+        self.assertFalse(any(item["id"] == room_id for item in json.loads(body)["rooms"]))
+
+        status, _, body = self.request("GET", "/rooms", token="token-b")
+        self.assertTrue(any(item["id"] == room_id for item in json.loads(body)["rooms"]))
+
+        status, joined = self.api("join", token="token-c", room=room_id)
+        self.assertEqual(status, 403)
+        status, joined = self.api("join", token="token-b", room=room_id)
+        self.assertEqual(status, 200, joined)
+
+        status, updated = self.api("access", {"private": True, "allowed": []}, token="token-a", room=room_id)
+        self.assertEqual(status, 200, updated)
+        self.assertNotIn("b", [person["userId"] for person in updated["room"]["members"]])
+        status, joined = self.api("join", token="token-b", room=room_id)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.api("close", token="token-a", room=room_id)[0], 200)
+
+    def test_revoke_live_room_permissions(self):
+        source = {"kind": "link", "url": "https://example.com/test.mp4", "title": "Test", "playback": "file"}
+        with mock.patch.object(self.social, "probe_link", return_value=source):
+            self.assertEqual(self.api("source", {"url": source["url"]})[0], 200)
+        guest = self.connect("token-b")
+        guest.send({"type": "voice", "joined": True})
+        guest.receive(lambda m: m["type"] == "voice" and m["joined"])
+        grants = dict.fromkeys(self.social.ROOM_GRANTS, False)
+        status, _ = self.api("permissions", {"userId": "b", "permissions": grants})
+        self.assertEqual(status, 200)
+        guest.receive(lambda m: m["type"] == "voice" and not m["joined"] and m["userId"] == "b")
+        self.assertFalse(self.social.clients[guest.hello["connectionId"]]["voice"])
+        for packet in ({"type": "chat", "text": "denied"},
+                       {"type": "playback", "paused": True, "position": 42},
+                       {"type": "voice", "joined": True}, {"type": "signal", "to": "a"}):
+            guest.send(packet)
+            guest.receive(lambda m: m["type"] == "permission-denied")
+        room = self.social.rooms[self.room]
+        self.assertFalse(room["messages"])
+        self.assertNotEqual(room["playback"]["position"], 42)
+        self.assertEqual(self.upload("direct.mp4", token="token-b", data=b"test")[0], 403)
+        self.assertEqual(self.api("subtitles", {"name": "test.srt"}, token="token-b")[0], 403)
+        grants["chat"] = True
+        self.assertEqual(self.api("permissions", {"userId": "b", "permissions": grants})[0], 200)
+        guest.send({"type": "chat", "text": "allowed"})
+        self.assertEqual(guest.receive(lambda m: m["type"] == "chat")["message"]["text"], "allowed")
+
+    def test_member_seek_does_not_move_room(self):
+        status, payload = self.select()
+        self.assertEqual(status, 200)
+        version = payload["room"]["sourceVersion"]
+        host = self.connect()
+        guest = self.connect("token-b")
+        host.send({
+            "type": "playback", "paused": False, "position": 12,
+            "action": "playback", "roomId": self.room, "sourceVersion": version,
+        })
+        host.receive(lambda m: m["type"] == "playback")
+        guest.send({
+            "type": "playback", "paused": False, "position": 3,
+            "action": "seek", "roomId": self.room, "sourceVersion": version,
+        })
+        guest.receive(lambda m: m["type"] == "permission-denied" and m["action"] == "playback")
+        host.send({
+            "type": "playback", "paused": False, "position": 20,
+            "action": "seek", "roomId": self.room, "sourceVersion": version,
+        })
+        moved = host.receive(lambda m: m["type"] == "playback" and m["playback"]["action"] == "seek")
+        self.assertEqual(moved["playback"]["position"], 20)
+        self.assertEqual(moved["playback"]["by"], "a")
+        self.assertEqual(self.social.rooms[self.room]["playback"]["position"], 20)
+
+    def test_guest_play_pause_does_not_move_the_room(self):
+        status, payload = self.select()
+        self.assertEqual(status, 200)
+        version = payload["room"]["sourceVersion"]
+        host = self.connect()
+        guest = self.connect("token-b")
+        host.send({
+            "type": "playback", "paused": False, "position": 40,
+            "action": "playback", "roomId": self.room, "sourceVersion": version,
+        })
+        host.receive(lambda m: m["type"] == "playback")
+        guest.send({
+            "type": "playback", "paused": True, "position": 3,
+            "action": "playback", "roomId": self.room, "sourceVersion": version,
+        })
+        guest.receive(lambda m: m["type"] == "permission-denied" and m["action"] == "playback")
+        playback = self.social.rooms[self.room]["playback"]
+        self.assertFalse(playback["paused"])
+        self.assertEqual(playback["position"], 40)
+        self.assertEqual(playback["by"], "a")
+
+    def test_granted_guest_can_seek(self):
+        status, payload = self.select()
+        self.assertEqual(status, 200)
+        version = payload["room"]["sourceVersion"]
+        grants = {**self.social.ROOM_GRANTS, "playback": True}
+        self.assertEqual(self.api("permissions", {"userId": "b", "permissions": grants})[0], 200)
+        host = self.connect()
+        guest = self.connect("token-b")
+        guest.send({
+            "type": "playback", "paused": False, "position": 18,
+            "action": "seek", "roomId": self.room, "sourceVersion": version,
+        })
+        moved = host.receive(lambda m: m["type"] == "playback" and m["playback"]["action"] == "seek")
+        self.assertEqual(moved["playback"]["position"], 18)
+        self.assertEqual(moved["playback"]["by"], "b")
+
+    def test_host_leave_keeps_playing_for_the_other_viewer(self):
+        status, payload = self.select()
+        self.assertEqual(status, 200)
+        version = payload["room"]["sourceVersion"]
+        host = self.connect()
+        guest = self.connect("token-b")
+        self.assertEqual(self.api("join", token="token-b")[0], 200)
+        host.send({
+            "type": "playback", "paused": False, "position": 25,
+            "action": "playback", "roomId": self.room, "sourceVersion": version,
+        })
+        host.receive(lambda m: m["type"] == "playback")
+        self.assertEqual(self.api("leave", token="token-a")[0], 200)
+        room = self.social.rooms[self.room]
+        self.assertIn("b", room["members"])
+        self.assertNotIn("a", room["members"])
+        self.assertFalse(room["playback"]["paused"])
+        time.sleep(1.1)
+        self.assertGreaterEqual(self.social.current_playback(room)["position"], 26)
+
+    def test_chat_reaction_toggles_for_the_room(self):
+        host = self.connect()
+        guest = self.connect("token-b")
+        self.assertEqual(self.api("join", token="token-b")[0], 200)
+        host.send({"type": "chat", "roomId": self.room, "text": "hello"})
+        message = guest.receive(lambda m: m["type"] == "chat")["message"]
+        guest.send({"type": "react", "roomId": self.room, "messageId": message["id"], "emoji": "👍"})
+        reacted = host.receive(lambda m: m["type"] == "reaction")
+        self.assertEqual(reacted["reactions"]["👍"], ["b"])
+        guest.send({"type": "react", "roomId": self.room, "messageId": message["id"], "emoji": "👍"})
+        cleared = host.receive(lambda m: m["type"] == "reaction")
+        self.assertNotIn("👍", cleared["reactions"])
+
+    def test_viewer_progress_is_visible_to_the_host(self):
+        self.assertEqual(self.select()[0], 200)
+        host = self.connect()
+        guest = self.connect("token-b")
+        self.assertEqual(self.api("join", token="token-b")[0], 200)
+        guest.send({"type": "progress", "roomId": self.room, "position": 33.5, "paused": False})
+        state = host.receive(lambda m: m["type"] == "views")
+        seen = {item["userId"]: item["position"] for item in state["views"]}
+        self.assertEqual(seen["b"], 33.5)
 
     def test_sync_multiple_sessions_and_reconnect(self):
         status, payload = self.select()
@@ -217,7 +387,7 @@ class PlaybackSyncTests(UploadTests):
         return thread, result
 
     def test_sync_membership_rechecked_after_probe(self):
-        for scenario in ("leave", "rejoin", "close"):
+        for scenario in ("leave", "rejoin", "revoke", "close"):
             with self.subTest(scenario=scenario):
                 if scenario != "leave":
                     async def restore():
@@ -237,6 +407,10 @@ class PlaybackSyncTests(UploadTests):
                             self.assertEqual(self.api("leave", token="token-b")[0], 200)
                             if scenario == "rejoin":
                                 self.assertEqual(self.api("join", token="token-b")[0], 200)
+                        elif scenario == "revoke":
+                            for allowed in (False, True):
+                                grants = {**self.social.ROOM_GRANTS, "media": allowed}
+                                self.assertEqual(self.api("permissions", {"userId": "b", "permissions": grants})[0], 200)
                         else:
                             self.assertEqual(self.api("close", token="token-a")[0], 200)
                     finally:
@@ -299,6 +473,164 @@ class PlaybackSyncTests(UploadTests):
 
         self.assertEqual(self.api("close")[0], 200)
         wait_for(lambda: first_id not in self.media.items and second_id not in self.media.items, 10)
+
+    def test_transcode_disconnect_during_first_drain_does_not_raise(self):
+        """A viewer whose phone drops the stream must not kill the transcode handler."""
+        fixture = self.fixtures / "direct.mp4"
+
+        class Fixture(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = fixture.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/direct.mp4"
+
+        class DropWriter:
+            def write(self, _data):
+                pass
+
+            async def drain(self):
+                raise ConnectionResetError("Connection lost")
+
+        async def run():
+            with mock.patch.object(self.social, "parse_public_url", side_effect=lambda value: urllib.parse.urlparse(value)):
+                await self.social.stream_transcode(DropWriter(), url, "360", "1")
+
+        try:
+            self.call(run())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_transcode_seek_returns_video_through_host_proxy(self):
+        """A seeked transcode must read the file through this host and return video."""
+        fixture = self.fixtures / "direct.mp4"
+
+        class Fixture(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(fixture.parent), **kwargs)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/direct.mp4"
+        received = bytearray()
+
+        class BufferWriter:
+            def write(self, data):
+                received.extend(data)
+
+            async def drain(self):
+                return None
+
+        async def run():
+            with mock.patch.object(self.social, "parse_public_url", side_effect=lambda value: urllib.parse.urlparse(value)):
+                await self.social.stream_transcode(BufferWriter(), url, "360", "1")
+
+        try:
+            self.call(run())
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"ftyp", received)
+        self.assertGreater(len(received), 1000)
+
+    def test_end_transcode_returns_with_unread_output(self):
+        import asyncio
+        import sys
+
+        async def run():
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c",
+                "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.stdout.read(1024)
+            await asyncio.sleep(0.3)
+            started = time.monotonic()
+            await self.social.end_transcode(proc, [sys.executable], "marker")
+            return time.monotonic() - started
+
+        self.assertLess(self.call(run()), 2)
+
+    def test_guest_can_watch_but_cannot_chat_or_use_voice(self):
+        status, _, body = self.request("POST", "/rooms", token="token-a", json_body={"name": "Guest night"})
+        self.assertEqual(status, 201, body)
+        room_id = json.loads(body)["room"]["id"]
+        status, _, body = self.request("POST", "/guest", token=None, json_body={"roomId": room_id, "name": "Sara"})
+        self.assertEqual(status, 201, body)
+        guest = json.loads(body)
+        status, joined = self.api("join", token=guest["token"], room=room_id)
+        self.assertEqual(status, 200, joined)
+        member = next(person for person in joined["room"]["members"] if person["userId"] == guest["userId"])
+        self.assertEqual(member["displayName"], "Sara")
+        self.assertEqual(member["permissions"], {"playback": False, "media": False, "chat": False, "voice": False})
+
+        status, _, body = self.request("GET", "/library", token=guest["token"])
+        self.assertEqual(status, 403)
+        status, _, body = self.request("POST", "/rooms", token=guest["token"], json_body={"name": "Nope"})
+        self.assertEqual(status, 403)
+
+        client = self.connect(guest["token"])
+        self.assertEqual(client.hello["you"]["displayName"], "Sara")
+        client.send({"type": "chat", "roomId": room_id, "text": "hello"})
+        denied = client.receive(lambda message: message["type"] == "permission-denied")
+        self.assertEqual(denied["action"], "chat")
+        client.send({"type": "voice", "roomId": room_id, "joined": True})
+        denied = client.receive(lambda message: message["type"] == "permission-denied")
+        self.assertEqual(denied["action"], "voice")
+
+    def test_chat_reply_keeps_the_original_message(self):
+        room_id = self.room
+        host = self.connect()
+        guest = self.connect("token-b")
+        host.send({"type": "chat", "roomId": room_id, "text": "start here"})
+        original = host.receive(lambda message: message["type"] == "chat")["message"]
+        guest.receive(lambda message: message["type"] == "chat" and message["message"]["id"] == original["id"])
+        guest.send({"type": "chat", "roomId": room_id, "text": "replying", "replyTo": original["id"]})
+        reply = guest.receive(lambda message: message["type"] == "chat" and message["message"]["text"] == "replying")["message"]
+        self.assertEqual(reply["reply"], {"id": str(original["id"]), "name": original["name"], "text": "start here"})
+        guest.send({"type": "chat", "roomId": room_id, "text": "missing", "replyTo": "nope"})
+        plain = guest.receive(lambda message: message["type"] == "chat" and message["message"]["text"] == "missing")["message"]
+        self.assertNotIn("reply", plain)
+
+    def test_ffmpeg_error_hides_the_source_url(self):
+        hidden = self.social.safe_ffmpeg_error(b"failed https://cdn.example/movie.mkv?token=secret now")
+        self.assertNotIn("cdn.example", hidden)
+        self.assertNotIn("secret", hidden)
+        self.assertIn("<url>", hidden)
+
+
+class PlaybackClientSyncTests(unittest.TestCase):
+    def test_transcode_hold_compares_live_playback_time(self):
+        """Structural: a transcode sync hold must use the current playhead.
+        streamOffset is only the start of the pipe, so a viewer stuck behind
+        that start time was left playing while the other person moved on.
+        Replace this with a browser assertion when seek decisions are callable.
+        """
+        source = (Path(__file__).resolve().parents[2] / "app.js").read_text(encoding="utf-8")
+        self.assertIn('video.addEventListener("seeked"', source)
+        self.assertIn("scheduleStreamRetry()", source[source.index("function checkOriginalPicture"):source.index("function fallbackQuality")])
+        start = source.index("function seekTo")
+        end = source.index("function noteStall")
+        body = source[start:end]
+        self.assertNotIn(
+            "target - streamOffset",
+            body,
+            "holdStream treats any target after the pipe start as already reached",
+        )
+        self.assertIn("playbackTime()", body)
 
 
 # Reuse the upload test fixture without collecting its tests a second time.

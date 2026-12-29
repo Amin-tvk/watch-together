@@ -3,12 +3,15 @@ let browseView = "home";
 let browsePeople = [];
 let browseLibraryState = "loading";
 let browseRoomsLoaded = false;
+let roomFilter = "all";
 let browseLibraryFilter = "all";
 let browseHomeFilter = "all";
 let browseLayout = "grid";
 let browseSelectedMedia = null;
 let browseHistorySavedAt = 0;
 let browseRoomSubmitting = false;
+let browseClockOffset = 0;
+let browseScheduleRoom = "";
 let browseProfileCache = new Map();
 const browseRenderCache = new Map();
 
@@ -40,6 +43,8 @@ function wIcon(name) {
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
     users: '<circle cx="9" cy="8" r="3"/><path d="M3 20v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1M16 5a3 3 0 0 1 0 6M18 14a4 4 0 0 1 3 4v2"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',
   };
   const span = document.createElement("span");
   span.className = "w-icon-wrap";
@@ -155,7 +160,8 @@ function wArtwork(item, title, wide = false) {
 
 function wRoomItem(entry) {
   if (!entry || !entry.title) return null;
-  return libraryItems.find((item) => item.Name === entry.title) || null;
+  return (entry.itemId && libraryItems.find((item) => item.Id === entry.itemId))
+    || libraryItems.find((item) => item.Name === entry.title) || null;
 }
 
 function wHost(entry) {
@@ -167,7 +173,7 @@ function wHost(entry) {
   return online || own || member || friend || cached || {
     userId: entry.hostId,
     displayName: entry.hostName || "Host",
-    avatar: "",
+    avatar: entry.hostAvatar || "",
   };
 }
 
@@ -201,7 +207,9 @@ function navigateBrowse(target) {
   show("home");
   syncBrowseNavigation();
   if (target === "home") renderContinueWatching();
+  if (target === "rooms-section") renderRooms(rooms);
   window.scrollTo(0, 0);
+  if (target === "library-section" && window.WatchLibrary) WatchLibrary.navigate();
 }
 
 function syncBrowseNavigation() {
@@ -215,7 +223,7 @@ function syncBrowseNavigation() {
 
 function closeBrowseDialogs() {
   let closed = false;
-  for (const id of ["w-room-dialog", "w-media-dialog"]) {
+  for (const id of ["w-room-dialog", "w-media-dialog", "w-delete-room", "w-schedule-dialog"]) {
     const dialog = w(id);
     if (dialog && dialog.open) {
       if (id === "w-room-dialog") closeRoomDialog();
@@ -234,7 +242,8 @@ function openBrowseDialog(id) {
 function renderHero() {
   const now = w("now");
   const live = (room && rooms.find((entry) => entry.id === room.id && entry.title))
-    || rooms.find((entry) => entry.title);
+    || rooms.find((entry) => wRoomActive(entry) && entry.title && !entry.paused)
+    || rooms.find((entry) => wRoomActive(entry) && entry.title);
   const featured = libraryItems.find((item) => (item.Name || "").trim().length > 2) || libraryItems[0];
   const item = live ? wRoomItem(live) : featured;
   const art = w("w-hero-art");
@@ -254,7 +263,7 @@ function renderHero() {
   w("w-home-empty").hidden = true;
   const title = live ? (live.title || live.name) : featured.Name;
   const current = Boolean(live && room && room.id === live.id);
-  if (!wChanged("hero", [live, item, current, Boolean(room), session && session.userId])) return;
+  if (!wChanged("hero", [live && { ...live, serverTime: 0 }, item, current, Boolean(room), session && session.userId])) return;
 
   art.replaceChildren(wArtwork(item, title, true));
   w("now-title").textContent = title;
@@ -267,7 +276,7 @@ function renderHero() {
     w("now-kicker").textContent = live.paused ? "Featured room" : "Watching now";
     w("now-meta").replaceChildren(
       wText("bdi", "", live.hostName), document.createTextNode(" · "),
-      wText("bdi", "", live.paused ? "Paused" : "Live"), document.createTextNode(" · "),
+      wText("bdi", "", live.paused ? "Paused" : "Playing"), document.createTextNode(" · "),
       wText("bdi", "", live.name)
     );
     description = (item && item.Overview) || "";
@@ -295,6 +304,7 @@ async function openBrowseRoom(roomId) {
 
 function wRoomParticipants(entry) {
   const participants = new Map();
+  for (const person of entry.participants || []) participants.set(person.userId, person);
   if (room && room.id === entry.id) {
     for (const person of room.members || []) participants.set(person.userId, person);
   }
@@ -304,38 +314,150 @@ function wRoomParticipants(entry) {
   return [...participants.values()];
 }
 
-function wRoomCard(entry) {
+function confirmRoomDeletion(entry) {
+  const dialog = w("w-delete-room");
+  const errorBox = w("w-delete-error");
+  const confirm = w("w-delete-confirm");
+  w("w-delete-title").textContent = `Delete “${entry.name}”?`;
+  errorBox.hidden = true;
+  confirm.onclick = () => wRun(async () => {
+    try {
+      await social(`/rooms/${entry.id}/close`, { method: "POST", body: "{}" });
+      if (room && room.id === entry.id) releaseCurrentRoom(false);
+      renderRooms(rooms.filter((item) => item.id !== entry.id));
+      dialog.close();
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.hidden = false;
+    }
+  }, confirm);
+  openBrowseDialog("w-delete-room");
+}
+
+function wRoomActive(entry) {
+  return Boolean(entry.memberCount) || Boolean(entry.schedule && entry.schedule.state === "running" && !entry.paused);
+}
+
+function wRoomScheduled(entry) {
+  return Boolean(entry.schedule && entry.schedule.state === "pending");
+}
+
+function wServerNow() {
+  return Date.now() / 1000 + browseClockOffset;
+}
+
+function wRoomPosition(entry) {
+  const base = Number(entry.position) || 0;
+  if (entry.paused || !entry.positionAt) return base;
+  return base + Math.max(0, wServerNow() - entry.positionAt);
+}
+
+function wRoomDuration(entry) {
+  return Number(entry.duration) || wItemDuration(wRoomItem(entry));
+}
+
+function wScheduleWhen(startAt) {
+  const date = new Date(startAt * 1000);
+  const today = new Date();
+  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (date.toDateString() === today.toDateString()) return `Today, ${time}`;
+  if (date.toDateString() === tomorrow.toDateString()) return `Tomorrow, ${time}`;
+  return `${date.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}, ${time}`;
+}
+
+function wScheduleCountdown(startAt) {
+  const seconds = Math.max(0, Math.round(startAt - wServerNow()));
+  if (seconds < 60) return "in less than a minute";
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `in ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `in ${hours} hr ${minutes % 60} min` : `in ${hours} hr`;
+  const days = Math.floor(hours / 24);
+  return `in ${days} ${days === 1 ? "day" : "days"}`;
+}
+
+function wRepeatLabel(repeat) {
+  return { daily: "Every day", weekly: "Every week" }[repeat] || "";
+}
+
+function wRoomStatus(entry) {
+  if (wRoomActive(entry)) {
+    if (!entry.title) return ["waiting", "Waiting"];
+    if (entry.paused) return wRoomScheduled(entry) ? ["scheduled", "Scheduled"] : ["paused", "Paused"];
+    return ["live", "Playing"];
+  }
+  if (wRoomScheduled(entry)) return ["scheduled", "Scheduled"];
+  return ["idle", "Offline"];
+}
+
+function wRoomCard(entry, manage) {
   const card = wEl("article", "w-room-card");
   const mine = Boolean(room && room.id === entry.id);
+  const owner = Boolean(session && session.userId === entry.hostId);
+  const active = wRoomActive(entry);
+  const [state, label] = wRoomStatus(entry);
+  card.dataset.state = state;
+  card.dataset.roomId = entry.id;
+  card.classList.toggle("is-current", mine);
   const join = wButton("", "w-room-cover", () => wRun(() => openBrowseRoom(entry.id), join));
-  join.setAttribute("aria-label", `${mine ? "Return to" : "Join"} ${entry.name}`);
+  join.setAttribute("aria-label", `${mine ? "Return to" : active ? "Join" : "Open"} ${entry.name}`);
   join.appendChild(wArtwork(wRoomItem(entry), entry.title || entry.name, true));
-  const hostOnline = browsePeople.some((person) => person.userId === entry.hostId);
-  const status = wEl("span", `w-badge w-room-status${hostOnline || entry.memberCount > 0 ? " is-online" : ""}`);
-  status.append(wEl("span", "w-status-dot"), document.createTextNode(
-    entry.title ? (entry.paused ? "Paused" : "Live") : (hostOnline ? "Host online" : "Waiting")
-  ));
+  const status = wEl("span", `w-badge w-room-status is-${state}`);
+  status.append(wEl("span", "w-status-dot"), document.createTextNode(label));
   join.appendChild(status);
-  const count = wEl("span", "w-badge w-room-count");
-  count.append(wIcon("users"), document.createTextNode(String(entry.memberCount || 0)));
-  count.setAttribute("aria-label", `${entry.memberCount || 0} participants`);
-  join.appendChild(count);
+  if (mine) join.appendChild(wEl("span", "w-badge w-room-count w-room-here", "You're here"));
+  else if (entry.memberCount) {
+    const count = wEl("span", "w-badge w-room-count");
+    count.append(wIcon("users"), document.createTextNode(String(entry.memberCount)));
+    count.setAttribute("aria-label", `${entry.memberCount} participants`);
+    join.appendChild(count);
+  }
+  const duration = entry.title ? wRoomDuration(entry) : 0;
+  if (duration > 0 && (wRoomPosition(entry) > 0 || !entry.paused)) {
+    const progress = wEl("span", "w-progress w-room-progress");
+    progress.appendChild(wEl("span"));
+    join.appendChild(progress);
+  }
 
   const body = wEl("div", "w-room-body");
-  body.appendChild(wText("h3", "w-room-title", entry.name));
+  body.appendChild(wText("h3", "w-room-title", entry.private ? `${entry.name} · Private` : entry.name));
   body.appendChild(wText("p", "w-room-media", entry.title || "No video selected yet"));
+  if (entry.schedule) {
+    const line = wEl("p", "w-room-schedule");
+    line.append(wIcon("clock"), wEl("span", "w-room-schedule-text"));
+    body.appendChild(line);
+  }
 
+  const hostPresent = entry.hostPresent ?? browsePeople.some((person) => person.userId === entry.hostId && person.roomId === entry.id);
   const host = wEl("div", "w-room-host");
   host.appendChild(wAvatar(wHost(entry)));
   const hostCopy = wEl("div", "w-room-host-copy");
-  hostCopy.appendChild(wText("span", "", entry.hostName || "Host"));
-  hostCopy.appendChild(wEl("small", "", hostOnline ? "Host online" : "Host offline"));
+  hostCopy.appendChild(wText("span", "", owner ? "You" : entry.hostName || "Host"));
+  hostCopy.appendChild(wEl("small", hostPresent ? "is-present" : "", hostPresent ? "Host in room" : "Room owner"));
   host.appendChild(hostCopy);
+  if (manage && owner) {
+    if (entry.title || entry.schedule) {
+      const schedule = wButton("", "w-icon-btn w-room-schedule-btn", () => openScheduleDialog(entry.id));
+      const action = entry.schedule ? "Edit schedule" : "Schedule playback";
+      schedule.setAttribute("aria-label", `${action} for ${entry.name}`);
+      schedule.setAttribute("aria-haspopup", "dialog");
+      schedule.title = action;
+      schedule.appendChild(wIcon("clock"));
+      host.appendChild(schedule);
+    }
+    const remove = wButton("", "w-icon-btn w-room-delete", () => confirmRoomDeletion(entry));
+    remove.setAttribute("aria-label", `Delete ${entry.name}`);
+    remove.title = "Delete room";
+    remove.appendChild(wIcon("trash"));
+    host.appendChild(remove);
+  }
   body.appendChild(host);
 
   const footer = wEl("div", "w-room-footer");
   const participation = wEl("div", "w-room-participants");
   const participants = wRoomParticipants(entry);
+  const total = entry.memberCount || 0;
   if (participants.length) {
     const stack = wEl("span", "w-avatar-stack");
     for (const person of participants.slice(0, 3)) {
@@ -347,75 +469,214 @@ function wRoomCard(entry) {
       avatar.setAttribute("aria-label", name);
       stack.appendChild(avatar);
     }
-    if (participants.length > 3) {
-      stack.appendChild(wEl("span", "w-avatar w-avatar-more", `+${participants.length - 3}`));
-    }
+    const extra = Math.max(total, participants.length) - 3;
+    if (extra > 0) stack.appendChild(wEl("span", "w-avatar w-avatar-more", `+${extra}`));
     participation.appendChild(stack);
   }
-  participation.appendChild(wEl("span", "w-muted", `${entry.memberCount || 0} ${entry.memberCount === 1 ? "participant" : "participants"}`));
+  const people = total ? `${total} watching` : active ? "Playing on its own" : "Nobody here";
+  participation.appendChild(wEl("span", "w-muted", people));
   footer.appendChild(participation);
-  const action = wButton(mine ? "Return to room" : "Join Room", `w-btn w-btn-small ${mine ? "w-btn-secondary" : "w-btn-primary"}`,
+  const action = wButton(mine ? "Return" : active ? "Join" : "Open", `w-btn w-btn-small ${active && !mine ? "w-btn-primary" : "w-btn-secondary"}`,
     () => wRun(() => openBrowseRoom(entry.id), action));
+  action.setAttribute("aria-label", `${mine ? "Return to" : active ? "Join" : "Open"} ${entry.name}`);
   footer.appendChild(action);
   body.appendChild(footer);
   card.append(join, body);
+  wPaintRoomClock(card, entry);
   return card;
 }
 
+function wPaintRoomClock(card, entry) {
+  const bar = card.querySelector(".w-room-progress > span");
+  if (bar) {
+    const duration = wRoomDuration(entry);
+    bar.style.width = `${duration ? Math.min(100, Math.max(0, wRoomPosition(entry) / duration * 100)) : 0}%`;
+  }
+  const text = card.querySelector(".w-room-schedule-text");
+  if (text && entry.schedule) {
+    const { startAt, state, repeat } = entry.schedule;
+    const value = state === "running"
+      ? "Scheduled playback is running"
+      : [`${wScheduleWhen(startAt)} · ${wScheduleCountdown(startAt)}`, wRepeatLabel(repeat)].filter(Boolean).join(" · ");
+    if (text.textContent !== value) text.textContent = value;
+  }
+}
+
+function wRoomFilterMatch(entry, filter) {
+  if (filter === "mine") return Boolean(session && entry.hostId === session.userId);
+  if (filter === "active") return wRoomActive(entry);
+  if (filter === "scheduled") return wRoomScheduled(entry);
+  return true;
+}
+
+function wRoomRank(entry) {
+  if (room && room.id === entry.id) return 0;
+  if (wRoomActive(entry)) return entry.paused || !entry.title ? 2 : 1;
+  if (wRoomScheduled(entry)) return 3;
+  return session && entry.hostId === session.userId ? 4 : 5;
+}
+
 function renderRooms(list) {
+  if (list && list !== rooms && list[0] && list[0].serverTime) {
+    browseClockOffset = list[0].serverTime - Date.now() / 1000;
+  }
   rooms = list || [];
   if (list && list.length) browseRoomsLoaded = true;
   const query = wNormalize(w("w-room-search").value);
   const matches = (entry) => !query || wNormalize(`${entry.name} ${entry.title || ""} ${entry.hostName || ""}`).includes(query);
-  const mine = rooms.filter((entry) => (room && entry.id === room.id)
-    || (session && entry.hostId === session.userId));
-  const others = rooms.filter((entry) => !mine.includes(entry));
-  const visibleMine = mine.filter(matches);
-  const visibleActive = rooms.filter(matches);
+  const ordered = [...rooms].sort((a, b) => wRoomRank(a) - wRoomRank(b)
+    || (wRoomScheduled(a) && wRoomScheduled(b) ? a.schedule.startAt - b.schedule.startAt : 0)
+    || (b.memberCount || 0) - (a.memberCount || 0));
+  const visible = ordered.filter((entry) => wRoomFilterMatch(entry, roomFilter) && matches(entry));
+  for (const button of w("w-room-filters").children) {
+    const filter = button.dataset.rooms;
+    const count = rooms.filter((entry) => wRoomFilterMatch(entry, filter)).length;
+    button.setAttribute("aria-pressed", String(filter === roomFilter));
+    button.querySelector(".w-chip-count").textContent = String(count);
+    button.classList.toggle("has-live", filter === "active" && count > 0);
+  }
 
-  const render = (id, entries) => {
-    const data = entries.map((entry) => {
-      const item = wRoomItem(entry);
-      const host = wHost(entry);
-      return [
-        entry, Boolean(room && room.id === entry.id),
-        item && [item.Id, item.ImageTags, item.BackdropImageTags],
-        [host.userId, host.displayName, host.avatar],
-        browsePeople.some((person) => person.userId === entry.hostId),
-        wRoomParticipants(entry).map((person) => [person.userId, person.displayName, person.username, person.avatar]),
-      ];
-    });
-    if (wChanged(id, data)) w(id).replaceChildren(...entries.map(wRoomCard));
-  };
-  render("w-my-rooms", visibleMine);
-  render("rooms", visibleActive);
-  w("w-my-rooms-empty").hidden = visibleMine.length > 0;
-  w("w-my-rooms-empty").textContent = query && mine.length
-    ? "Your room doesn't match this search."
-    : "You're not in a room yet.";
-  w("rooms-empty").hidden = visibleActive.length > 0 || !browseRoomsLoaded;
+  const signature = (entries) => entries.map((entry) => {
+    const item = wRoomItem(entry);
+    const host = wHost(entry);
+    const { serverTime, ...stable } = entry;
+    return [
+      stable, Boolean(room && room.id === entry.id), session && session.userId,
+      item && [item.Id, item.ImageTags, item.BackdropImageTags, item.RunTimeTicks],
+      [host.userId, host.displayName, host.avatar],
+      wRoomParticipants(entry).map((person) => [person.userId, person.displayName, person.username, person.avatar]),
+    ];
+  });
+
+  if (wChanged("rooms", [roomFilter, signature(visible)])) {
+    const groups = roomFilter === "all" ? [
+      ["Active now", visible.filter(wRoomActive)],
+      ["Scheduled", visible.filter((entry) => !wRoomActive(entry) && wRoomScheduled(entry))],
+      ["Other rooms", visible.filter((entry) => !wRoomActive(entry) && !wRoomScheduled(entry))],
+    ].filter(([, entries]) => entries.length) : [["", visible]];
+    w("rooms").replaceChildren(...groups.filter(([, entries]) => entries.length).map(([title, entries]) => {
+      const group = wEl("section", "w-room-group");
+      if (title) {
+        const heading = wEl("h2", "w-room-group-title", title);
+        heading.appendChild(wEl("span", "w-chip-count", String(entries.length)));
+        group.appendChild(heading);
+      }
+      const grid = wEl("div", "w-room-grid");
+      grid.append(...entries.map((entry) => wRoomCard(entry, true)));
+      group.appendChild(grid);
+      return group;
+    }));
+  }
+  w("rooms-empty").hidden = visible.length > 0 || !browseRoomsLoaded;
   w("rooms-empty").textContent = query
     ? "No rooms match your search."
+    : roomFilter === "mine" ? "You haven’t created any rooms yet."
+    : roomFilter === "active" ? "No rooms are active right now. Open one to get things started."
+    : roomFilter === "scheduled" ? "Nothing is scheduled. Use the clock on one of your rooms to set a start time."
     : "No rooms yet. Create one so others can join.";
-  w("w-room-count").textContent = `${rooms.length} ${rooms.length === 1 ? "room" : "rooms"}`;
+  w("w-room-count").textContent = `${visible.length} ${visible.length === 1 ? "room" : "rooms"}`;
+  w("w-room-count").hidden = !query;
   w("w-rooms-loading").hidden = browseRoomsLoaded;
 
-  const homeRooms = [...mine, ...others].slice(0, 3);
-  render("w-home-rooms", homeRooms);
+  const activeCount = rooms.filter(wRoomActive).length;
+  const scheduledCount = rooms.filter((entry) => !wRoomActive(entry) && wRoomScheduled(entry)).length;
+  w("w-home-rooms-title").textContent = activeCount ? "Active rooms" : scheduledCount ? "Upcoming rooms" : "Rooms";
+  w("w-home-rooms-note").textContent = activeCount
+    ? `${activeCount} ${activeCount === 1 ? "room is" : "rooms are"} active right now.`
+    : scheduledCount ? `${scheduledCount} scheduled ${scheduledCount === 1 ? "room" : "rooms"} coming up.`
+    : "No one is watching right now. Open a room or create a new one.";
+  const homeRooms = ordered.slice(0, 4);
+  if (wChanged("w-home-rooms", signature(homeRooms))) {
+    w("w-home-rooms").replaceChildren(...homeRooms.map((entry) => wRoomCard(entry, false)));
+  }
   w("w-home-rooms-empty").hidden = homeRooms.length > 0 || !browseRoomsLoaded;
   renderHero();
   paintContinue();
   renderQuickStart();
 }
 
+function wLocalInput(date) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function wPresetTime(preset) {
+  const now = new Date();
+  if (preset === "tonight" || preset === "tomorrow") {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (preset === "tomorrow" ? 1 : 0), 21, 0);
+    if (date.getTime() <= now.getTime() + 60000) date.setDate(date.getDate() + 1);
+    return date;
+  }
+  return new Date(Math.ceil((now.getTime() + Number(preset) * 60000) / 60000) * 60000);
+}
+
+function wReadStart(input) {
+  const value = input.value ? new Date(input.value).getTime() / 1000 : NaN;
+  if (!Number.isFinite(value)) throw new Error("Choose a start time.");
+  if (value < wServerNow() + 10) throw new Error("Choose a start time in the future.");
+  return value;
+}
+
+function openScheduleDialog(roomId) {
+  const entry = room && room.id === roomId ? room : rooms.find((item) => item.id === roomId);
+  if (!entry || !session || entry.hostId !== session.userId) return;
+  browseScheduleRoom = roomId;
+  const schedule = entry.schedule;
+  w("w-schedule-room").textContent = entry.name;
+  w("w-schedule-title").textContent = schedule ? "Edit schedule" : "Schedule playback";
+  const start = w("w-schedule-start");
+  start.min = wLocalInput(new Date());
+  start.value = wLocalInput(schedule && schedule.state === "pending" ? new Date(schedule.startAt * 1000) : wPresetTime(60));
+  w("w-schedule-repeat").value = schedule ? schedule.repeat || "none" : "none";
+  const position = room && room.id === roomId ? expectedPosition() : wRoomPosition(entry);
+  w("w-schedule-from-start-row").hidden = position < 5;
+  w("w-schedule-from-start").checked = schedule ? schedule.fromStart !== false : true;
+  const now = new Date();
+  document.querySelector('[data-schedule-preset="tonight"]').hidden = now.getHours() >= 21 || (now.getHours() === 20 && now.getMinutes() >= 58);
+  w("w-schedule-remove").hidden = !schedule;
+  w("w-schedule-error").hidden = true;
+  openBrowseDialog("w-schedule-dialog");
+}
+
+async function saveSchedule(remove) {
+  const roomId = browseScheduleRoom;
+  const errorBox = w("w-schedule-error");
+  const button = w(remove ? "w-schedule-remove" : "w-schedule-save");
+  errorBox.hidden = true;
+  await wRun(async () => {
+    try {
+      const payload = { startAt: null };
+      if (!remove) {
+        const entry = rooms.find((item) => item.id === roomId) || room;
+        payload.startAt = wReadStart(w("w-schedule-start"));
+        payload.repeat = w("w-schedule-repeat").value;
+        payload.fromStart = w("w-schedule-from-start-row").hidden || w("w-schedule-from-start").checked;
+        const duration = room && room.id === roomId && video.readyState >= 1
+          ? playbackDuration() : entry ? wRoomDuration(entry) : 0;
+        if (duration > 0 && Number.isFinite(duration)) payload.duration = duration;
+      }
+      const data = await social(`/rooms/${roomId}/schedule`, { method: "POST", body: JSON.stringify(payload) });
+      w("w-schedule-dialog").close();
+      if (room && room.id === roomId) await enterRoom(data.room);
+      showToast(remove ? "Schedule removed" : `Playback scheduled for ${wScheduleWhen(payload.startAt)}`, true);
+    } catch (error) {
+      errorBox.textContent = error.message || "Could not save the schedule.";
+      errorBox.hidden = false;
+    }
+  }, button);
+}
+
 function renderQuickStart() {
   if (!w("w-start")) return;
-  const description = room
+  const restricted = room && !canInRoom("media");
+  const description = restricted
+    ? "The host has restricted media changes. Playing a link will leave this room and create a new one."
+    : room
     ? "Paste a direct video link to play it in your current room."
     : "Paste a direct video link to create a room. Anyone signed in can join.";
   w("w-start-description").textContent = description;
   if (!w("w-quick-link-submit").disabled) {
-    w("w-quick-link-submit").textContent = room ? "Play in current room" : "Play link";
+    w("w-quick-link-submit").textContent = restricted ? "Play in a new room" : room ? "Play in current room" : "Play link";
   }
 }
 
@@ -556,6 +817,7 @@ function renderBrowseFriends() {
 }
 
 function openMediaDetails(item) {
+  if (window.WatchLibrary && WatchLibrary.openJellyfin(item)) return;
   browseSelectedMedia = item;
   w("w-media-art").replaceChildren(wArtwork(item, item.Name, true));
   w("w-media-title").textContent = item.Name;
@@ -563,7 +825,7 @@ function openMediaDetails(item) {
   w("w-media-genres").replaceChildren(...(item.Genres || []).map((genre) => wText("span", "w-tag", genre)));
   w("w-media-description").textContent = item.Overview || "No description is available for this video.";
   w("w-media-error").hidden = true;
-  w("w-media-add").textContent = room ? "Add to current room" : "Add to room";
+  w("w-media-add").textContent = room && canInRoom("media") ? "Add to current room" : "Add to new room";
   openBrowseDialog("w-media-dialog");
 
   const userId = session && session.userId;
@@ -583,11 +845,60 @@ function openMediaDetails(item) {
 
 async function addMediaToRoom(item) {
   if (w("w-media-dialog").open) w("w-media-dialog").close();
-  if (room) {
+  if (room && canInRoom("media")) {
     await playLibraryItem(item);
     return;
   }
   openRoomDialog({ item });
+}
+
+let wAllowed = [];
+
+function wAllowedNames() {
+  return wAllowed.slice();
+}
+
+function wAllowedReset() {
+  wAllowed = [];
+  wRenderAllowed();
+}
+
+function wRenderAllowed() {
+  const box = w("w-create-allowed");
+  if (!box) return;
+  const friends = (friendsState.friends || []).filter((person) => person.username);
+  const rows = friends.map((person) => {
+    const label = wEl("label", "w-check");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = wAllowed.includes(person.username);
+    input.addEventListener("change", () => {
+      if (input.checked && !wAllowed.includes(person.username)) wAllowed.push(person.username);
+      if (!input.checked) wAllowed = wAllowed.filter((name) => name !== person.username);
+    });
+    label.append(input, document.createTextNode(person.displayName || person.username));
+    return label;
+  });
+  const extras = wAllowed.filter((name) => !friends.some((person) => person.username === name)).map((name) => {
+    const row = wEl("div", "w-allowed-extra");
+    row.append(wEl("span", "", name));
+    const remove = wButton("Remove", "w-btn w-btn-secondary w-btn-small", () => {
+      wAllowed = wAllowed.filter((item) => item !== name);
+      wRenderAllowed();
+    });
+    row.appendChild(remove);
+    return row;
+  });
+  box.replaceChildren(...rows, ...extras);
+}
+
+function wAddAllowedName() {
+  const input = w("w-create-allowed-name");
+  const name = input.value.trim();
+  if (!name) return;
+  if (!wAllowed.includes(name)) wAllowed.push(name);
+  input.value = "";
+  wRenderAllowed();
 }
 
 function updateRoomMediaFields() {
@@ -598,6 +909,15 @@ function updateRoomMediaFields() {
   w("room-link").required = type === "link";
   w("w-room-library").required = type === "library";
   w("w-room-upload").required = type === "upload";
+  const privateOn = w("w-create-private-on").checked;
+  w("w-create-private-fields").hidden = !privateOn;
+  w("w-room-public-note").hidden = privateOn;
+  const schedulable = type === "library" || type === "link";
+  w("w-create-schedule").hidden = !schedulable;
+  const on = schedulable && w("w-create-schedule-on").checked;
+  w("w-create-schedule-fields").hidden = !on;
+  w("w-create-start").required = on;
+  if (on && !w("w-create-start").value) w("w-create-start").value = wLocalInput(wPresetTime(60));
 }
 
 function openRoomDialog(options = {}) {
@@ -611,7 +931,9 @@ function openRoomDialog(options = {}) {
     return option;
   }));
   select.querySelectorAll("option").forEach((option) => { option.dir = "auto"; });
-  w("w-room-media-type").querySelector('option[value="library"]').disabled = libraryItems.length === 0;
+  const libraryOption = w("w-room-media-type").querySelector('option[value="library"]');
+  libraryOption.disabled = libraryItems.length === 0;
+  libraryOption.textContent = libraryItems.length ? "From your library" : "From your library (empty)";
   if (options.item) {
     w("w-room-media-type").value = "library";
     select.value = options.item.Id;
@@ -620,6 +942,7 @@ function openRoomDialog(options = {}) {
     w("w-room-media-type").value = options.type || "none";
   }
   w("w-room-leave-note").hidden = !room;
+  wAllowedReset();
   updateRoomMediaFields();
   form.hidden = false;
   openBrowseDialog("w-room-dialog");
@@ -649,6 +972,7 @@ function readWatchHistory() {
 }
 
 function saveWatchHistory(force = false) {
+  if (window.WatchLibrary) WatchLibrary.saveProgress(force);
   if (!session || !room || !room.source || !video.currentSrc) return;
   if (video.readyState < 2) return;
   const now = Date.now();
@@ -786,7 +1110,7 @@ async function resumeWatchHistory(entry) {
   // Joining or changing a shared room would change playback for everyone there.
   // Resume in a new room when the current room has other participants.
   // Uploaded videos are stored with their original room.
-  if (room && (room.members || []).length > 1 && entry.kind !== "upload") {
+  if (room && ((room.members || []).length > 1 || !canInRoom("media")) && entry.kind !== "upload") {
     const created = await social("/rooms", {
       method: "POST",
       body: JSON.stringify({ name: String(entry.title || "Watch together").slice(0, 40) }),
@@ -800,10 +1124,7 @@ async function resumeWatchHistory(entry) {
   }
 
   if (entry.kind === "upload") {
-    const data = await social(`/rooms/${room.id}/source`, {
-      method: "POST",
-      body: JSON.stringify({ uploadId: entry.uploadId }),
-    });
+    const data = await requestRoomSource(room.id, { uploadId: entry.uploadId });
     await enterRoom(data.room);
   } else if (entry.kind === "library") {
     const item = libraryItems.find((movie) => movie.Id === entry.itemId);
@@ -817,10 +1138,7 @@ async function resumeWatchHistory(entry) {
       });
       await enterRoom(created.room);
     } else {
-      const data = await social(`/rooms/${room.id}/source`, {
-        method: "POST",
-        body: JSON.stringify({ url: entry.url }),
-      });
+      const data = await requestRoomSource(room.id, { url: entry.url });
       await enterRoom(data.room);
     }
   }
@@ -839,7 +1157,7 @@ async function resumeWatchHistory(entry) {
 }
 
 function resetBrowseState() {
-  for (const id of ["w-room-dialog", "w-media-dialog"]) {
+  for (const id of ["w-room-dialog", "w-media-dialog", "w-delete-room", "w-schedule-dialog"]) {
     const dialog = w(id);
     if (dialog && dialog.open) dialog.close();
   }
@@ -857,13 +1175,14 @@ function resetBrowseState() {
   w("w-rooms-error").hidden = true;
   w("w-library-error").hidden = true;
   browseRoomsLoaded = false;
+  roomFilter = "all";
   browseLibraryState = "loading";
   browseLibraryFilter = "all";
   browseHomeFilter = "all";
   libraryItems = [];
   rooms = [];
   for (const id of ["w-home-search", "w-library-search", "w-room-search"]) w(id).value = "";
-  for (const id of ["w-home-rooms", "w-home-movies", "w-home-friends", "w-continue-list", "movies", "rooms", "w-my-rooms", "w-hero-art"]) {
+  for (const id of ["w-home-rooms", "w-home-movies", "w-home-friends", "w-continue-list", "movies", "rooms", "w-hero-art"]) {
     w(id).replaceChildren();
   }
   syncBrowseNavigation();
@@ -871,7 +1190,13 @@ function resetBrowseState() {
 
 document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("[data-browse]").forEach((button) => {
-    button.addEventListener("click", () => navigateBrowse(button.dataset.browse));
+    button.addEventListener("click", () => {
+      if (button.dataset.browse === "rooms-section") {
+        roomFilter = "all";
+        w("w-room-search").value = "";
+      }
+      navigateBrowse(button.dataset.browse);
+    });
   });
   document.querySelectorAll("[data-create-room]").forEach((button) => {
     button.addEventListener("click", () => openRoomDialog());
@@ -879,6 +1204,13 @@ document.addEventListener("DOMContentLoaded", () => {
   w("w-brand").addEventListener("click", () => navigateBrowse("home"));
   w("w-nav-profile").addEventListener("click", () => w("open-profile").click());
   w("w-room-search").addEventListener("input", () => renderRooms(rooms));
+  for (const button of w("w-room-filters").children) {
+    button.addEventListener("click", () => {
+      roomFilter = button.dataset.rooms;
+      renderRooms(rooms);
+    });
+  }
+  w("w-delete-cancel").addEventListener("click", () => w("w-delete-room").close());
   w("w-library-search").addEventListener("input", renderLibraryViews);
   w("w-home-search").addEventListener("input", renderLibraryViews);
   w("w-library-sort").addEventListener("change", renderLibraryViews);
@@ -921,11 +1253,8 @@ document.addEventListener("DOMContentLoaded", () => {
         browseRoomSubmitting = true;
         button.textContent = "Opening…";
         let data;
-        if (room) {
-          data = await social(`/rooms/${room.id}/source`, {
-            method: "POST",
-            body: JSON.stringify({ url }),
-          });
+        if (room && canInRoom("media")) {
+          data = await requestRoomSource(room.id, { url });
         } else {
           let name = parsed.pathname.split("/").filter(Boolean).pop() || parsed.hostname;
           try { name = decodeURIComponent(name); } catch {
@@ -955,10 +1284,42 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   w("w-room-media-type").addEventListener("change", updateRoomMediaFields);
+  w("w-create-schedule-on").addEventListener("change", updateRoomMediaFields);
+  w("w-create-private-on").addEventListener("change", () => {
+    if (w("w-create-private-on").checked) wRenderAllowed();
+    updateRoomMediaFields();
+  });
+  w("w-create-allowed-add").addEventListener("click", () => wAddAllowedName());
+  w("w-create-allowed-name").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      wAddAllowedName();
+    }
+  });
+  w("w-schedule-close").addEventListener("click", () => w("w-schedule-dialog").close());
+  w("w-schedule-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveSchedule(false);
+  });
+  w("w-schedule-remove").addEventListener("click", () => saveSchedule(true));
+  for (const button of document.querySelectorAll("[data-schedule-preset]")) {
+    button.addEventListener("click", () => {
+      w("w-schedule-start").value = wLocalInput(wPresetTime(button.dataset.schedulePreset));
+      w("w-schedule-error").hidden = true;
+    });
+  }
+  setInterval(() => {
+    if (document.hidden || !rooms.length || w("home").hidden) return;
+    const byId = new Map(rooms.map((entry) => [entry.id, entry]));
+    for (const card of document.querySelectorAll(".w-room-card[data-room-id]")) {
+      const entry = byId.get(card.dataset.roomId);
+      if (entry) wPaintRoomClock(card, entry);
+    }
+  }, 5000);
   w("w-room-close").addEventListener("click", closeRoomDialog);
   w("w-room-cancel").addEventListener("click", closeRoomDialog);
   w("w-media-close").addEventListener("click", () => w("w-media-dialog").close());
-  for (const id of ["w-room-dialog", "w-media-dialog"]) {
+  for (const id of ["w-room-dialog", "w-media-dialog", "w-delete-room", "w-schedule-dialog"]) {
     const dialog = w(id);
     dialog.addEventListener("click", (event) => {
       if (event.target !== dialog) return;
@@ -997,7 +1358,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   w("w-library-upload").addEventListener("click", () => {
-    if (room) {
+    if (room && canInRoom("media")) {
       show("player");
       w("upload-file").click();
     } else {

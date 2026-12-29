@@ -4,17 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#09090B" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>Watch</title>
-  <link rel="stylesheet" href="styles.css?v=upload1" />
-  <link rel="stylesheet" href="design-system.css?v=phase1-v2" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="apple-touch-icon" href="icon.png?v=2.4" />
+  <link rel="stylesheet" href="styles.css?v=app-20261228" />
+  <link rel="stylesheet" href="design-system.css?v=app-20261228" />
+  <link rel="stylesheet" href="watch-room.css?v=telegram-20261229" />
+  <link rel="stylesheet" href="mini-player.css?v=ux-20261228" />
+  <link rel="stylesheet" href="library.css?v=ux-20261228" />
 </head>
 <body>
   <div id="toast" class="toast" hidden></div>
 
   <main id="login" class="auth-screen netflix-auth">
     <header class="auth-top">
-      <div class="wordmark">WATCH</div>
+      <div class="wordmark"><span class="w-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg></span><span>WATCH</span></div>
     </header>
     <section class="auth-card">
       <h1>Sign In</h1>
@@ -29,19 +33,24 @@
         <p id="login-error" class="error" hidden></p>
         <button id="auth-submit" type="submit">Sign In</button>
       </form>
+      <form id="guest-form" hidden>
+        <label>Your name<input id="guest-name" maxlength="24" autocomplete="nickname" placeholder="Name" required /></label>
+        <p id="guest-error" class="error" hidden></p>
+        <button type="submit">Watch as guest</button>
+      </form>
       <p class="switch-line">
         <button id="tab-login" class="linkish active" type="button">Sign In</button>
         <span>·</span>
         <button id="tab-register" class="linkish" type="button">New here? Register</button>
       </p>
       <p class="app-download" data-app-download>
-        <a href="/download.html">Get the Android app</a>
+        <a class="download-btn" href="/download.html">Get the Android app</a>
       </p>
     </section>
   </main>
 
   <main id="profile-setup" class="auth-screen netflix-auth" hidden>
-    <header class="auth-top"><div class="wordmark">WATCH</div></header>
+    <header class="auth-top"><div class="wordmark"><span class="w-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg></span><span>WATCH</span></div></header>
     <section class="auth-card">
       <h1>Create your profile</h1>
       <p class="lead">Everyone needs a profile before they can watch.</p>
@@ -75,7 +84,7 @@
         <button id="w-nav-profile" type="button">Profile</button>
       </nav>
       <div class="w-header-actions">
-        <a class="w-header-link" data-app-download href="/download.html">Get the app</a>
+        <a class="w-header-link w-download-link" data-app-download href="/download.html">Get the app</a>
         <button id="logout" class="w-header-link" type="button">Sign out</button>
         <button id="open-profile" class="w-account" type="button" title="Profile" data-tooltip="Profile" aria-label="Open profile">
           <span class="w-account-avatar">
@@ -115,6 +124,15 @@
         </section>
         <div id="w-home-loading" class="w-skeleton w-skeleton-hero" aria-hidden="true"></div>
 
+        <section class="w-app-card" data-app-download>
+          <img src="/icon.png?v=2.4" alt="" width="48" height="48" />
+          <div>
+            <strong>Watch for Android</strong>
+            <p>Install the app once. Later updates download and install from inside Watch.</p>
+          </div>
+          <a class="w-btn w-btn-primary" href="/download.html">Get the app</a>
+        </section>
+
         <section id="w-start" class="w-start" aria-labelledby="w-start-title">
           <div class="w-start-copy">
             <h2 id="w-start-title">Start watching together</h2>
@@ -143,24 +161,24 @@
           <span class="w-current-open">Return to room <svg class="w-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
         </button>
 
-        <section id="w-continue-section" class="w-section">
-          <div class="w-section-head"><div><h2>Continue watching</h2></div></div>
-          <div id="w-continue-list" class="w-carousel"></div>
-          <div id="w-continue-empty" class="w-empty w-empty-compact">
-            <p>Videos you start watching will appear here.</p>
-          </div>
-        </section>
-
         <section class="w-section">
           <div class="w-section-head">
-            <div><h2>Active rooms</h2><p>Join a room and watch together.</p></div>
+            <div><h2 id="w-home-rooms-title">Rooms</h2><p id="w-home-rooms-note">Join a room or return to one you created.</p></div>
             <div class="w-actions">
               <button class="w-btn w-btn-ghost" type="button" data-browse="rooms-section">View all</button>
               <button class="w-btn w-btn-secondary" type="button" data-create-room>Create room</button>
             </div>
           </div>
           <div id="w-home-rooms" class="w-room-grid"></div>
-          <div id="w-home-rooms-empty" class="w-empty w-empty-compact"><p>No active rooms yet. Create one to start watching together.</p></div>
+          <div id="w-home-rooms-empty" class="w-empty w-empty-compact"><p>No rooms yet. Create one to start watching together.</p></div>
+        </section>
+
+        <section id="w-continue-section" class="w-section">
+          <div class="w-section-head"><div><h2>Continue watching</h2></div></div>
+          <div id="w-continue-list" class="w-carousel"></div>
+          <div id="w-continue-empty" class="w-empty w-empty-compact">
+            <p>Videos you start watching will appear here.</p>
+          </div>
         </section>
 
         <section class="w-section">
@@ -188,7 +206,7 @@
 
       <section id="rooms-section" class="w-view" hidden>
         <div class="w-page-head">
-          <div><p class="w-eyebrow">Watch together</p><h1>Rooms</h1><p>All rooms are available to anyone signed in to this server.</p></div>
+          <div><p class="w-eyebrow">Watch together</p><h1>Rooms</h1><p>Public rooms are open to anyone signed in. Private rooms only show up for people you invite.</p></div>
           <div class="w-actions">
             <button id="w-rooms-link" class="w-btn w-btn-secondary" type="button">Use video link</button>
             <button id="room-create-toggle" class="w-btn w-btn-primary" type="button">Create room</button>
@@ -196,7 +214,12 @@
         </div>
         <div class="w-toolbar">
           <label class="w-search"><svg class="w-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input id="w-room-search" type="search" placeholder="Search rooms, hosts, or videos" aria-label="Search rooms" dir="auto" /></label>
-          <span id="w-room-count" class="w-muted"></span>
+          <div id="w-room-filters" class="w-chips" role="group" aria-label="Filter rooms">
+            <button type="button" class="w-chip" data-rooms="all" aria-pressed="true">All rooms <span class="w-chip-count">0</span></button>
+            <button type="button" class="w-chip" data-rooms="active" aria-pressed="false"><span class="w-status-dot" aria-hidden="true"></span>Active now <span class="w-chip-count">0</span></button>
+            <button type="button" class="w-chip" data-rooms="scheduled" aria-pressed="false">Scheduled <span class="w-chip-count">0</span></button>
+            <button type="button" class="w-chip" data-rooms="mine" aria-pressed="false">My rooms <span class="w-chip-count">0</span></button>
+          </div>
         </div>
         <div id="w-rooms-error" class="w-error" role="alert" hidden>
           <span>Could not load rooms.</span>
@@ -205,16 +228,9 @@
         <div id="w-rooms-loading" class="w-room-grid" role="status" aria-label="Loading rooms" hidden>
           <div class="w-skeleton w-skeleton-room"></div><div class="w-skeleton w-skeleton-room"></div><div class="w-skeleton w-skeleton-room"></div>
         </div>
-        <section class="w-section">
-          <div class="w-section-head"><h2>Active rooms</h2></div>
-          <div id="rooms" class="w-room-grid"></div>
-          <p id="rooms-empty" class="w-empty">No rooms yet. Create one so others can join.</p>
-        </section>
-        <section class="w-section">
-          <div class="w-section-head"><h2>My rooms</h2></div>
-          <div id="w-my-rooms" class="w-room-grid"></div>
-          <p id="w-my-rooms-empty" class="w-empty w-empty-compact">You're not in a room yet.</p>
-        </section>
+        <p id="w-room-count" class="w-muted" role="status"></p>
+        <div id="rooms" class="w-room-groups"></div>
+        <p id="rooms-empty" class="w-empty">No rooms yet. Create one so others can join.</p>
       </section>
 
       <section id="library-section" class="w-view" hidden>
@@ -273,29 +289,38 @@
       </div>
     </main>
 
-    <main id="player" class="stage player-screen" hidden>
+<main id="player" class="stage player-screen" hidden>
       <div id="stage-empty" class="stage-empty">
-        <div class="brand-mark">W</div>
+        <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg></div>
         <h2>Create or join a room</h2>
         <p>Paste a direct video link, then invite the others to join.</p>
       </div>
       <div id="notice" class="notice" hidden></div>
-      <header class="stage-head">
-        <button id="back" class="icon-btn back-btn" type="button" aria-label="Back">
+            <div class="wr-layout">
+        <div class="wr-main">
+          <header class="stage-head">
+            <button id="back" class="icon-btn back-btn" type="button" aria-label="Back">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.2 5.2 8.4 12l6.8 6.8-1.4 1.4L5.6 12l8.2-8.2z"/></svg>
         </button>
-        <div>
-          <strong id="player-title" dir="auto"></strong>
-          <div class="status-row">
-            <span id="status-live" class="status-pill">Paused</span>
-            <span id="status-quality" class="status-chip">Auto</span>
-            <span id="status-people" class="status-chip">1 watching</span>
-          </div>
-          <small id="player-status" hidden></small>
-        </div>
-        <button id="leave-room" class="icon-btn" type="button">Leave</button>
-      </header>
-      <div class="video-shell">
+            <div class="wr-room-heading">
+              <h1 id="wr-room-name" dir="auto"></h1>
+              <div class="status-row">
+                <span id="wr-presence" class="wr-presence"><i></i><span id="wr-presence-text">Online</span></span>
+                <span id="status-live" class="status-pill">Paused</span>
+                <span id="status-quality" class="status-chip">Auto</span>
+              </div>
+              <small id="player-status" hidden></small>
+            </div>
+            <div class="wr-header-actions">
+              <button id="wr-people" class="wr-people" type="button" aria-label="Show participants">
+                <span id="wr-avatars" class="wr-avatars" aria-hidden="true"></span>
+                <span id="status-people" class="status-chip">1 watching</span>
+              </button>
+              <button id="share-room" class="icon-btn" type="button" aria-label="Share room"><span>Share</span></button>
+              <button id="leave-room" class="icon-btn" type="button" aria-label="Leave room"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/></svg><span>Leave</span></button>
+            </div>
+          </header>
+<div class="video-shell">
         <video id="video" playsinline></video>
         <div id="fs-top" class="fs-top" hidden>
           <button id="fs-back" class="top-icon" type="button" aria-label="Exit full screen">
@@ -308,6 +333,10 @@
           </button>
         </div>
         <div id="settings-menu" class="quality-menu settings-menu" hidden>
+          <div class="settings-menu-head">
+            <strong>Player settings</strong>
+            <button type="button" data-player-action="close" aria-label="Close settings">Close</button>
+          </div>
           <button type="button" data-player-action="quality">Quality</button>
           <button type="button" data-player-action="subs">Subtitles</button>
           <button type="button" data-player-action="chat">Chat</button>
@@ -332,6 +361,10 @@
           </button>
         </div>
         <div id="skip-flash" class="skip-flash" hidden></div>
+        <button id="wr-resume" class="wr-resume" type="button" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6L19.2 12z"/></svg>
+          <span>Tap to keep watching in sync</span>
+        </button>
         <div id="chrome" class="chrome">
           <div class="chrome-bar">
             <button id="play-toggle" class="chrome-btn play" type="button" aria-label="Play">
@@ -351,6 +384,7 @@
             <span id="time-label" class="chrome-time" dir="ltr">00:00</span>
             <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek" />
             <span id="time-duration" class="chrome-time" dir="ltr">00:00</span>
+            <div id="host-views" class="host-views" hidden></div>
             <button id="quality-toggle" class="chrome-btn" type="button" aria-label="Quality">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.2 4.4 8.2 12 12.2l7.6-4z"/><path d="m4.4 12 7.6 4 7.6-4"/><path d="m4.4 15.8 7.6 4 7.6-4"/></svg>
             </button>
@@ -364,41 +398,85 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.2 12.2V11a4.8 4.8 0 0 1 9.6 0v1.2"/><path d="M5.4 12.4h2.4v4.4H5.4A1.6 1.6 0 0 1 3.8 15.2v-1.2a1.6 1.6 0 0 1 1.6-1.6zm11.2 0h2.4a1.6 1.6 0 0 1 1.6 1.6v1.2a1.6 1.6 0 0 1-1.6 1.6h-2.4z"/><path d="M16.6 16.8v.6a2.4 2.4 0 0 1-2.4 2.4H12"/></svg>
               <i class="voice-dot"></i>
             </button>
+            <button id="wr-settings" class="chrome-btn" type="button" aria-label="Settings" aria-controls="settings-menu"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10m4 0h2M4 17h4m4 0h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
             <button id="fullscreen" class="chrome-btn" type="button" aria-label="Full screen">
               <svg class="icon-enter" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v4M16 4h4v4M8 20H4v-4M20 16v4h-4"/></svg>
               <svg class="icon-exit" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M20 15h-5v5"/></svg>
             </button>
           </div>
         </div>
+        <div id="wr-empty" class="wr-empty" hidden>
+          <svg class="wr-empty-art" viewBox="0 0 240 150" aria-hidden="true">
+            <ellipse cx="120" cy="132" rx="83" ry="9" fill="#000" opacity=".35"/>
+            <path d="M38 31c28-9 54-9 82-2 28-7 54-7 82 2v88c-28-8-54-8-82-1-28-7-54-7-82 1z" fill="#19191f" stroke="#3b3840"/>
+            <path d="M57 20h126a8 8 0 0 1 8 8v91a8 8 0 0 1-8 8H57a8 8 0 0 1-8-8V28a8 8 0 0 1 8-8z" fill="#222127" stroke="#454149"/>
+            <path d="M65 20v107M175 20v107" stroke="#454149"/>
+            <path d="M50 36h15M50 57h15M50 78h15M50 99h15M175 36h15M175 57h15M175 78h15M175 99h15" stroke="#454149"/>
+            <circle cx="120" cy="73" r="27" fill="#19191f" stroke="#514b53"/>
+            <path d="m114 60 22 13-22 13z" fill="#c9c3c8"/>
+          </svg>
+          <h2>Ready for movie night?</h2>
+          <p>Add a video and watch it together. Everyone in the room stays in sync.</p>
+          <button id="wr-empty-add" class="wr-btn wr-primary" type="button"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Add Media</span></button>
+        </div>
       </div>
-      <form id="source-form" class="source-form">
-        <input id="source-link" placeholder="Paste a direct .mp4 or .m3u8 link" />
-        <button type="submit">Play Link</button>
-      </form>
-      <div class="upload-controls">
-        <input id="upload-file" type="file" accept=".mp4,.mkv,.avi,.mov,.webm,video/mp4,video/x-matroska,video/x-msvideo,video/quicktime,video/webm" hidden />
-        <button id="upload-video" class="tool" type="button">Upload video</button>
+
+          <section class="wr-media" aria-label="Media information">
+            <div class="wr-media-main">
+              <div id="wr-media-art" class="wr-media-art" aria-hidden="true"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4m10 0h4M3 16h4m10 0h4M7 12h10"/></svg></div>
+              <div class="wr-media-copy">
+                <div id="wr-media-eyebrow" class="wr-eyebrow">Now in this room</div>
+                <strong id="player-title" dir="auto"></strong>
+                <div class="wr-media-meta">
+                  <span id="wr-media-status">No video selected</span>
+                  <span id="wr-media-duration" hidden></span>
+                  <span id="wr-media-quality" hidden></span>
+                  <span id="wr-media-source" hidden></span>
+                  <span id="place-label" class="place-label" dir="ltr" hidden></span>
+                  <span id="buffer-label" class="buffer-label" dir="ltr" hidden></span>
+                </div>
+              </div>
+              <button id="wr-add-media" class="wr-btn wr-primary" type="button"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Add Media</span></button>
+            </div>
+<div class="upload-controls">
+
+
         <span id="upload-status" role="status" aria-live="polite"></span>
         <progress id="upload-progress" max="100" value="0" aria-label="Video upload progress" hidden></progress>
         <button id="upload-cancel" class="tool" type="button" hidden>Cancel</button>
       </div>
-      <p id="source-error" class="error source-error" hidden></p>
-      <div class="player-tools">
-        <label id="quality-wrap">Quality
-          <select id="quality">
-            <option value="auto">Auto</option>
-            <option value="original">Original</option>
-          </select>
-        </label>
-        <button id="voice-toggle" class="tool" type="button">Voice</button>
-        <button id="chat-toggle" class="tool" type="button">Chat</button>
-      </div>
-      <div id="voice-box" class="voice-box" hidden>
-        <span class="live-dot"></span>
-        <p id="voice-status">Voice connected</p>
-        <button id="voice-mute" class="tool" type="button">Mute</button>
-      </div>
-      <section id="chat" class="chat">
+
+            <div id="wr-schedule" class="wr-schedule" hidden>
+              <svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <div class="wr-schedule-copy">
+                <strong id="wr-schedule-title"></strong>
+                <span id="wr-schedule-detail"></span>
+              </div>
+              <button id="wr-schedule-edit" class="wr-btn wr-secondary" type="button" aria-haspopup="dialog" hidden>Schedule</button>
+            </div>
+
+            <div id="wr-room-media" class="wr-room-media" hidden>
+              <span class="wr-room-media-label">In this room</span>
+              <div id="wr-room-media-list" class="wr-room-media-list"></div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="wr-social" aria-label="Room conversation">
+          <div class="wr-social-head">
+            <div>
+              <h2>Watch party</h2>
+              <p id="wr-social-summary"></p>
+            </div>
+            <button id="wr-voice-shortcut" class="wr-voice-shortcut" type="button" aria-label="Open voice controls"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/></svg></button>
+          </div>
+          <div class="wr-tabs" role="tablist" aria-label="Room social panel">
+            <button id="wr-tab-chat" type="button" role="tab" data-wr-tab="chat" aria-controls="wr-panel-chat" aria-selected="true">Chat</button>
+            <button id="wr-tab-participants" type="button" role="tab" data-wr-tab="participants" aria-controls="wr-panel-participants" aria-selected="false" tabindex="-1">Participants <span id="wr-participant-count">0</span></button>
+            <button id="wr-tab-voice" type="button" role="tab" data-wr-tab="voice" aria-controls="wr-panel-voice" aria-selected="false" tabindex="-1">Voice</button>
+          </div>
+          <div id="wr-panel-chat" class="wr-social-panel" role="tabpanel" aria-labelledby="wr-tab-chat">
+<section id="chat" class="chat">
         <header class="chat-head">
           <div>
             <strong>Room chat</strong>
@@ -409,11 +487,137 @@
         <div id="chat-log" class="chat-log">
           <p id="chat-empty" class="chat-empty">No messages yet. React while you watch.</p>
         </div>
+        <div id="chat-reply" class="chat-reply" hidden>
+          <span id="chat-reply-text" dir="auto"></span>
+          <button id="chat-reply-cancel" type="button" aria-label="Cancel reply">Cancel</button>
+        </div>
         <form id="chat-form" class="chat-form">
           <input id="chat-text" maxlength="400" placeholder="Write a message" dir="auto" aria-label="Chat message" />
           <button type="submit">Send</button>
         </form>
       </section>
+
+            <div id="wr-chat-closed" class="wr-chat-closed" hidden>
+              <svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H7l-4 2V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/></svg>
+              <p>Chat is closed.</p>
+              <button id="wr-chat-reopen" class="wr-btn wr-secondary" type="button">Open chat</button>
+            </div>
+          </div>
+          <div id="wr-panel-participants" class="wr-social-panel wr-participants-panel" role="tabpanel" aria-labelledby="wr-tab-participants" hidden>
+            <button id="wr-defaults" type="button" class="wr-btn wr-secondary" hidden>Default permissions</button>
+            <form id="wr-room-access" class="wr-room-access" hidden>
+              <p class="wr-muted">Private room. Add a username to let them in.</p>
+              <div class="w-allowed-add">
+                <input id="wr-access-name" maxlength="24" placeholder="Username" autocomplete="off" />
+                <button class="wr-btn wr-secondary" type="submit">Add</button>
+              </div>
+              <p id="wr-access-list" class="wr-muted"></p>
+              <p id="wr-access-error" class="error" hidden></p>
+            </form>
+            <p id="wr-access-note" class="wr-muted" hidden></p>
+            <ul id="wr-participants" class="wr-participants"></ul>
+          </div>
+          <div id="wr-panel-voice" class="wr-social-panel wr-voice-panel" role="tabpanel" aria-labelledby="wr-tab-voice" hidden>
+            <div class="wr-voice-card">
+              <div class="wr-voice-symbol"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/></svg></div>
+              <h3 id="wr-voice-title">Talk while you watch</h3>
+              <p id="wr-voice-description">Join voice to talk with everyone in this room.</p>
+              <div id="wr-voice-controls"><button id="voice-toggle" class="tool" type="button">Join voice</button></div>
+<div id="voice-box" class="voice-box" hidden>
+        <span class="live-dot"></span>
+        <p id="voice-status">Voice connected</p>
+        <button id="voice-mute" class="tool" type="button">Mute</button>
+      </div>
+
+            </div>
+            <div class="wr-voice-list-head">In voice <span id="wr-voice-count">0</span></div>
+            <ul id="wr-voice-participants" class="wr-participants"></ul>
+            <p id="wr-voice-empty" class="wr-muted">No one has joined voice yet.</p>
+          </div>
+        </aside>
+      </div>
+
+<div class="player-tools">
+        <label id="quality-wrap">Quality
+          <select id="quality">
+            <option value="auto">Auto</option>
+            <option value="original">Original</option>
+          </select>
+        </label>
+        <button id="chat-toggle" class="tool" type="button">Chat</button>
+      </div>
+
+      <dialog id="wr-permissions" class="wr-dialog" aria-labelledby="wr-permissions-title" aria-describedby="wr-permissions-note">
+        <header class="wr-dialog-head">
+          <div>
+            <h2 id="wr-permissions-title">Permissions</h2>
+            <p id="wr-permissions-note"></p>
+          </div>
+          <button id="wr-permissions-close" class="wr-close" type="button" aria-label="Close permissions"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        </header>
+        <form id="wr-permissions-form">
+          <label><span>Control playback<small>Play, pause, and seek. Off until you allow it.</small></span><input type="checkbox" role="switch" name="playback"></label>
+          <label><span>Manage media &amp; queue<small>Change videos, uploads and shared subtitles</small></span><input type="checkbox" role="switch" name="media"></label>
+          <label><span>Send messages<small>Chat stays readable when off</small></span><input type="checkbox" role="switch" name="chat"></label>
+          <label><span>Join voice<small>Talk and listen in the voice room</small></span><input type="checkbox" role="switch" name="voice"></label>
+          <p id="wr-permissions-error" role="alert" hidden></p>
+          <footer>
+            <button class="wr-btn wr-secondary" id="wr-permissions-reset" type="button">Use defaults</button>
+            <button class="wr-btn wr-primary" type="submit">Save changes</button>
+          </footer>
+        </form>
+      </dialog>
+
+      <dialog id="wr-media-dialog" class="wr-dialog" aria-labelledby="wr-media-dialog-title">
+        <header class="wr-dialog-head">
+          <div>
+            <h2 id="wr-media-dialog-title">Add Media</h2>
+            <p>Choose something to watch together.</p>
+          </div>
+          <button id="wr-media-close" class="wr-close" type="button" aria-label="Close Add Media"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        </header>
+        <div class="wr-dialog-body">
+          <nav class="wr-add-options" aria-label="Media sources">
+            <div class="wr-upload-option">
+              <input id="upload-file" type="file" accept=".mp4,.mkv,.avi,.mov,.webm,video/mp4,video/x-matroska,video/x-msvideo,video/quicktime,video/webm" hidden />
+              <button id="upload-video" class="tool" type="button"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg><span>Upload video</span></button>
+            </div>
+            <button class="wr-add-option" type="button" data-wr-add="library" aria-pressed="true"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 9 5 3-5 3z"/></svg><span>Jellyfin library</span></button>
+            <button class="wr-add-option" type="button" data-wr-add="room" aria-pressed="false"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4m10 0h4M3 16h4m10 0h4M7 12h10"/></svg><span>In this room</span></button>
+            <button class="wr-add-option" type="button" data-wr-add="link" aria-pressed="false"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg><span>Play direct link</span></button>
+            <button class="wr-add-option" type="button" data-wr-add="download" aria-pressed="false"><svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 21h14"/></svg><span>Download from link</span></button>
+          </nav>
+          <div class="wr-add-content">
+            <section id="wr-add-library" data-wr-add-panel="library">
+              <h3>Jellyfin library</h3>
+              <input id="wr-library-search" type="search" placeholder="Search your library" aria-label="Search your library" autocomplete="off" />
+              <div id="wr-library-list" class="wr-library-list"></div>
+            </section>
+            <section id="wr-add-room" data-wr-add-panel="room" hidden>
+              <h3>In this room</h3>
+              <div id="wr-dialog-room-list" class="wr-library-list"></div>
+            </section>
+            <section id="wr-add-link" data-wr-add-panel="link" hidden>
+              <h3>Play direct link</h3>
+              <p class="wr-dialog-description">Play a direct video link for everyone in the room. This streams the link without saving a copy to the room.</p>
+              <label class="wr-field-label" for="source-link">Direct video link</label>
+<form id="source-form" class="source-form">
+        <input id="source-link" placeholder="Paste a direct .mp4 or .m3u8 link" />
+        <button type="submit">Play Link</button>
+        <button id="save-link" type="button">Save on server</button>
+      </form>
+      <p id="save-link-status" class="wr-dialog-description" hidden></p>
+
+            </section>
+            <section id="wr-add-download" data-wr-add-panel="download" hidden>
+              <p id="wr-download-status" class="error source-error" role="alert" hidden></p>
+              <iframe id="wr-download-frame" title="Download manager" style="width:100%;height:65vh;min-height:360px;border:0;border-radius:10px;background:#0d1117" allow="clipboard-read; clipboard-write"></iframe>
+            </section>
+            <p id="source-error" class="error source-error" hidden></p>
+            <p id="wr-media-error" class="error source-error" role="alert" hidden></p>
+          </div>
+        </div>
+      </dialog>
       <audio id="remote-audio" autoplay></audio>
     </main>
 
@@ -429,7 +633,7 @@
   <main id="profile" class="profile-screen" hidden>
     <header class="profile-top">
       <button id="profile-back" class="linkish" type="button">Back</button>
-      <div class="wordmark">WATCH</div>
+      <div class="wordmark"><span class="w-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg></span><span>WATCH</span></div>
     </header>
     <section class="profile-hero">
       <span class="profile-avatar-wrap">
@@ -455,6 +659,12 @@
     <section class="profile-block">
       <h2>Friends</h2>
       <div id="profile-friends" class="people-row"></div>
+      <p id="profile-friends-empty" class="muted" hidden>No friends yet. Send a request from the Friends page.</p>
+    </section>
+    <section class="profile-block" data-app-download>
+      <h2>Android app</h2>
+      <p class="muted">Get Watch on your phone. After this install, updates download inside the app.</p>
+      <p class="app-download"><a class="download-btn" href="/download.html">Get the app</a></p>
     </section>
     <form id="profile-form" class="auth-card profile-edit" hidden>
       <h2>Edit profile</h2>
@@ -479,7 +689,7 @@
   <main id="person" class="profile-screen" hidden>
     <header class="profile-top">
       <button id="person-back" class="linkish" type="button">Back</button>
-      <div class="wordmark">WATCH</div>
+      <div class="wordmark"><span class="w-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg></span><span>WATCH</span></div>
     </header>
     <section class="profile-hero">
       <span class="profile-avatar-wrap">
@@ -527,14 +737,80 @@
         <input id="w-room-upload" type="file" accept=".mp4,.mkv,.avi,.mov,.webm,video/mp4,video/x-matroska,video/x-msvideo,video/quicktime,video/webm" />
         <p class="w-hint">MP4, MKV, AVI, MOV, or WebM. The upload starts after the room is created.</p>
       </div>
-      <p class="w-hint">This room will be available to anyone signed in to this server.</p>
-      <p id="w-room-leave-note" class="w-hint" hidden>Creating a new room will leave your current room.</p>
+      <div id="w-create-schedule" class="w-field w-create-schedule" hidden>
+        <label class="w-check"><input id="w-create-schedule-on" type="checkbox" /> Schedule playback for later</label>
+        <div id="w-create-schedule-fields" class="w-field" hidden>
+          <label for="w-create-start">Start at</label>
+          <input id="w-create-start" type="datetime-local" />
+          <label for="w-create-repeat">Repeat</label>
+          <select id="w-create-repeat">
+            <option value="none">Once</option>
+            <option value="daily">Every day</option>
+            <option value="weekly">Every week</option>
+          </select>
+          <p class="w-hint">Playback starts on its own at this time, even if nobody is in the room.</p>
+        </div>
+      </div>
+      <div id="w-create-private" class="w-field w-create-schedule">
+        <label class="w-check"><input id="w-create-private-on" type="checkbox" /> Private room</label>
+        <div id="w-create-private-fields" class="w-field" hidden>
+          <p class="w-hint">Only the people you add can see and join this room.</p>
+          <div id="w-create-allowed" class="w-allowed-list"></div>
+          <label for="w-create-allowed-name">Add by username</label>
+          <div class="w-allowed-add">
+            <input id="w-create-allowed-name" maxlength="24" placeholder="Username" autocomplete="off" />
+            <button id="w-create-allowed-add" class="w-btn w-btn-secondary" type="button">Add</button>
+          </div>
+        </div>
+      </div>
+      <p class="w-hint" id="w-room-public-note">This room will be available to anyone signed in to this server.</p>
+      <p id="w-room-leave-note" class="w-hint" hidden>You’ll switch to the new room. Your current room will stay in Rooms.</p>
       <p id="room-error" class="error" role="alert" hidden></p>
       <div class="w-dialog-actions">
         <button id="w-room-cancel" class="w-btn w-btn-secondary" type="button">Cancel</button>
         <button id="w-room-submit" type="submit" class="w-btn w-btn-primary">Create Room</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="w-schedule-dialog" class="w-dialog" aria-labelledby="w-schedule-title">
+    <div class="w-dialog-head">
+      <div><p class="w-eyebrow" id="w-schedule-room" dir="auto"></p><h2 id="w-schedule-title">Schedule playback</h2></div>
+      <button id="w-schedule-close" class="w-icon-btn" type="button" aria-label="Close"><svg class="w-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>
+    <form id="w-schedule-form" class="w-form">
+      <label for="w-schedule-start">Start at</label>
+      <input id="w-schedule-start" type="datetime-local" required />
+      <div class="w-chips w-schedule-presets" role="group" aria-label="Quick start times">
+        <button type="button" class="w-chip" data-schedule-preset="15">In 15 min</button>
+        <button type="button" class="w-chip" data-schedule-preset="60">In 1 hour</button>
+        <button type="button" class="w-chip" data-schedule-preset="tonight">Tonight 9 PM</button>
+        <button type="button" class="w-chip" data-schedule-preset="tomorrow">Tomorrow 9 PM</button>
+      </div>
+      <label for="w-schedule-repeat">Repeat</label>
+      <select id="w-schedule-repeat">
+            <option value="none">Once</option>
+            <option value="daily">Every day</option>
+            <option value="weekly">Every week</option>
+      </select>
+      <label class="w-check" id="w-schedule-from-start-row"><input id="w-schedule-from-start" type="checkbox" checked /> Play from the beginning</label>
+      <p class="w-hint" id="w-schedule-help">The room waits until this time, then plays on its own even if nobody is watching. Anyone who joins later lands at the current point.</p>
+      <p id="w-schedule-error" class="error" role="alert" hidden></p>
+      <div class="w-dialog-actions">
+        <button id="w-schedule-remove" class="w-btn w-btn-secondary" type="button" hidden>Remove schedule</button>
+        <button id="w-schedule-save" class="w-btn w-btn-primary" type="submit">Save schedule</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="w-delete-room" class="w-dialog" aria-labelledby="w-delete-title" aria-describedby="w-delete-description">
+    <h2 id="w-delete-title">Delete room?</h2>
+    <p id="w-delete-description">Everyone will leave this room. Its chat and queue will be permanently deleted.</p>
+    <p id="w-delete-error" class="error" role="alert" hidden></p>
+    <div class="w-dialog-actions">
+      <button id="w-delete-cancel" type="button" class="w-btn w-btn-secondary" autofocus>Cancel</button>
+      <button id="w-delete-confirm" type="button" class="w-btn w-btn-primary">Delete room</button>
+    </div>
   </dialog>
 
   <dialog id="w-media-dialog" class="w-dialog w-media-dialog" aria-labelledby="w-media-title">
@@ -555,8 +831,39 @@
     </div>
   </dialog>
 
+  <aside id="mini-player" class="mini-player" aria-label="Mini player" hidden>
+    <div id="mini-progress" class="mini-progress" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <span id="mini-progress-bar"></span>
+    </div>
+    <div id="mini-preview" class="mini-preview">
+      <button id="mini-preview-restore" class="mini-preview-restore" type="button" aria-label="Restore Watch Room" tabindex="-1"></button>
+    </div>
+    <div class="mini-bar">
+      <button id="mini-info" class="mini-info" type="button" aria-label="Restore Watch Room">
+        <strong id="mini-title" dir="auto"></strong>
+        <span id="mini-room" dir="auto"></span>
+      </button>
+      <div class="mini-controls">
+        <button id="mini-play" class="mini-control" type="button" aria-label="Play" title="Play">
+          <svg class="mini-icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6L19.2 12z"/></svg>
+          <svg class="mini-icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5h3.4v13H7zm6.6 0H17v13h-3.4z"/></svg>
+        </button>
+        <button id="mini-expand" class="mini-control" type="button" aria-label="Expand to Watch Room" title="Expand to Watch Room">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="mini-close" class="mini-control" type="button" aria-label="Close mini player" title="Close mini player">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+
   <script src="hls.min.js"></script>
-  <script src="browse.js?v=phase1-v2"></script>
-  <script src="app.js?v=phase1-v2"></script>
+  <script src="browse.js?v=sync-20261229h"></script>
+  <script src="app.js?v=telegram-20261229"></script>
+  <script src="link-subtitles.js?v=sync-20261229k"></script>
+  <script src="watch-room.js?v=sync-20261229h"></script>
+  <script src="mini-player.js?v=mini-preview-20261227"></script>
+  <script src="library.js?v=permissions-20261227"></script>
 </body>
 </html>

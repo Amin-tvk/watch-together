@@ -13,23 +13,28 @@ import secrets
 import shutil
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import local_media
+import media_library
 
-HOST = "127.0.0.1"
-PORT = 8098
-JELLYFIN = "http://127.0.0.1:8096"
+HOST = os.environ.get("WATCH_SOCIAL_HOST", "127.0.0.1")
+PORT = int(os.environ.get("WATCH_SOCIAL_PORT", "8098"))
+JELLYFIN = os.environ.get("WATCH_JELLYFIN", "http://127.0.0.1:8096").rstrip("/")
 DATA = Path("/opt/watch/social/data")
-CREDENTIALS = Path("/opt/watch/credentials.txt")
+if os.environ.get("WATCH_DATA"):
+    DATA = Path(os.environ["WATCH_DATA"])
+CREDENTIALS = Path(os.environ.get("WATCH_CREDENTIALS", "/opt/watch/credentials.txt"))
 MAX_BODY = 1_800_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,24}$")
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-MEDIA_EXT = (".mp4", ".webm", ".ogg", ".ogv", ".mov", ".m4v", ".m3u8")
+MEDIA_EXT = (".mp4", ".mkv", ".webm", ".ogg", ".ogv", ".mov", ".m4v", ".m3u8")
 MEDIA_TYPES = (
     "video/",
     "audio/",
@@ -58,6 +63,14 @@ pending_leaves = {}
 playback_sessions = {}
 lock = asyncio.Lock()
 uploads = None
+library = None
+
+
+def get_library():
+    global library
+    if library is None:
+        library = media_library.MediaLibrary(sys.modules[__name__])
+    return library
 
 
 def get_uploads():
@@ -83,6 +96,10 @@ def save_json(path, value):
 
 
 def credentials():
+    user = os.environ.get("WATCH_ADMIN_USER", "").strip()
+    password = os.environ.get("WATCH_ADMIN_PASSWORD", "")
+    if user and password:
+        return {"admin_user": user, "admin_password": password}
     values = {}
     for line in CREDENTIALS.read_text(encoding="utf-8").splitlines():
         if "=" in line:
@@ -112,6 +129,15 @@ def jellyfin(path, method="GET", body=None, token=None):
         return error.code, payload
 
 
+def cached_admin_token():
+    if ADMIN_SESSION["token"] and time.time() - ADMIN_SESSION["at"] < 1800:
+        return ADMIN_SESSION["token"]
+    token = admin_token()
+    ADMIN_SESSION["token"] = token
+    ADMIN_SESSION["at"] = time.time()
+    return token
+
+
 def admin_token():
     creds = credentials()
     status, payload = jellyfin(
@@ -127,10 +153,30 @@ def admin_token():
 def user_from_token(token):
     if not token:
         return None
+    guest = GUESTS.get(token)
+    if guest:
+        return {"id": guest["id"], "username": guest["name"], "guest": True, "roomId": guest["roomId"]}
+    now = time.monotonic()
+    cached = TOKEN_CACHE.get(token)
+    if cached and cached[0] > now:
+        return cached[1]
     status, payload = jellyfin("/Users/Me", token=token)
     if status != 200 or not payload:
+        TOKEN_CACHE.pop(token, None)
         return None
-    return {"id": payload["Id"], "username": payload["Name"]}
+    user = {"id": payload["Id"], "username": payload["Name"]}
+    if len(TOKEN_CACHE) > 256:
+        TOKEN_CACHE.clear()
+    # Range requests recheck the same login many times a minute.
+    TOKEN_CACHE[token] = (now + 15, user)
+    return user
+
+
+def guest_name(user_id):
+    for guest in GUESTS.values():
+        if guest["id"] == user_id:
+            return guest["name"]
+    return "Guest"
 
 
 def profiles():
@@ -138,6 +184,18 @@ def profiles():
 
 
 def public_profile(user_id, username=None):
+    if str(user_id).startswith("guest-"):
+        name = guest_name(user_id)
+        return {
+            "userId": user_id,
+            "username": name,
+            "displayName": name,
+            "bio": "",
+            "emojis": [],
+            "complete": True,
+            "avatar": "",
+            "guest": True,
+        }
     stored = profiles().get(user_id, {})
     avatar = AVATARS / f"{user_id}.jpg"
     return {
@@ -273,7 +331,9 @@ def json_response(status, payload):
         403: "Forbidden",
         404: "Not Found",
         409: "Conflict",
+        405: "Method Not Allowed",
         502: "Bad Gateway",
+        503: "Service Unavailable",
     }.get(status, "OK")
     header = (
         f"HTTP/1.1 {status} {reason}\r\n"
@@ -382,18 +442,105 @@ def probe_link(url):
     return {"kind": "link", "url": url, "title": title[:80], "playback": kind}
 
 
-def room_summary(room):
+def room_summary(room, hosts=None):
     source = room.get("source") or {}
-    host = public_profile(room["hostId"])
+    if hosts is None:
+        hosts = profiles()
+    host = hosts.get(room["hostId"], {})
+
+    def person(user_id):
+        if str(user_id).startswith("guest-"):
+            name = guest_name(user_id)
+            return {"userId": user_id, "username": name, "displayName": name, "avatar": "", "guest": True}
+        stored = hosts.get(user_id, {})
+        return {
+            "userId": user_id,
+            "username": stored.get("username") or "",
+            "displayName": stored.get("displayName") or stored.get("username") or "",
+            "avatar": f"/avatar/{user_id}" if (AVATARS / f"{user_id}.jpg").exists() else "",
+        }
+
+    playback = room["playback"]
+    schedule = room.get("schedule")
+    duration = source.get("duration") or source.get("libraryDuration") or 0
+    if not duration and source and library is not None:
+        duration = library.schedule_duration(room)
     return {
         "id": room["id"],
         "name": room["name"],
         "hostId": room["hostId"],
         "hostName": host.get("displayName") or host.get("username") or "Host",
+        "hostAvatar": person(room["hostId"])["avatar"],
         "memberCount": len(room["members"]),
+        "participants": [person(uid) for uid in room["members"][:4]],
+        "hostPresent": room["hostId"] in room["members"],
         "title": source.get("title") or "",
-        "paused": bool(room["playback"]["paused"]),
+        "itemId": source.get("itemId") if source.get("kind") == "library" else "",
+        "paused": bool(playback["paused"]),
+        "position": float(playback.get("position") or 0),
+        "positionAt": float(playback.get("at") or 0),
+        "serverTime": time.time(),
+        "duration": float(duration or 0),
+        "schedule": {
+            "startAt": schedule["startAt"], "state": schedule["state"],
+            "repeat": schedule.get("repeat", "none"), "fromStart": not schedule.get("offset"),
+        } if schedule else None,
+        "private": bool(room.get("private")),
     }
+
+
+def can_see_room(room, user_id):
+    if not room.get("private"):
+        return True
+    if user_id == room["hostId"] or user_id in room["members"]:
+        return True
+    return user_id in (room.get("allowed") or [])
+
+
+def parse_allowed(data, host_id):
+    names = data.get("allowed") or []
+    if not isinstance(names, list) or len(names) > 40:
+        raise ValueError("Choose who can join this room.")
+    allowed = [host_id]
+    for item in names:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        user_id = find_profile_by_username(text)
+        if not user_id and text in profiles():
+            user_id = text
+        if not user_id:
+            raise ValueError(f"No account named {text}.")
+        if user_id not in allowed:
+            allowed.append(user_id)
+    return allowed
+
+
+def room_views(room):
+    views = room.get("_views") or {}
+    shown = []
+    for user_id in room["members"]:
+        profile = public_profile(user_id)
+        item = views.get(user_id) or {}
+        shown.append({
+            "userId": user_id,
+            "name": profile.get("displayName") or profile.get("username") or "Viewer",
+            "position": item.get("position"),
+            "paused": item.get("paused"),
+            "at": item.get("at"),
+        })
+    return shown
+
+
+async def publish_views(room):
+    payload = json.dumps({"type": "views", "roomId": room["id"], "views": room_views(room)}, ensure_ascii=False)
+    for client in list(clients.values()):
+        if client["user"]["id"] != room["hostId"]:
+            continue
+        try:
+            await ws_send(client["writer"], payload)
+        except Exception:
+            pass
 
 
 def current_playback(room):
@@ -418,6 +565,8 @@ def set_room_source(room, source, user_id):
     room["sourceVersion"] = room.get("sourceVersion", 0) + 1
     room["playbackVersion"] = room.get("playbackVersion", 0) + 1
     room["playback"] = {"paused": True, "position": 0, "at": time.time(), "by": user_id}
+    if library is not None and not room.get("_queue_transition"):
+        library.external_source_changed(room, source, user_id)
 
 
 def change_membership_version(room, user_id):
@@ -425,19 +574,176 @@ def change_membership_version(room, user_id):
     versions[user_id] = versions.get(user_id, 0) + 1
 
 
+# Guests follow the room clock. Play, pause, and seek stay with the host
+# until the host turns Control playback on for that person.
+CHAT_REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🔥")
+HOST_GRANTS = {"playback": True, "media": True, "chat": True, "voice": True}
+ROOM_GRANTS = {"playback": False, "media": True, "chat": True, "voice": True}
+# A shared link lets someone watch. Chat, voice, and room control stay off.
+GUEST_GRANTS = {"playback": False, "media": False, "chat": False, "voice": False}
+GUESTS = {}
+ADMIN_SESSION = {"token": "", "at": 0.0}
+TOKEN_CACHE = {}
+
+
+def room_grants(room, user_id):
+    if str(user_id).startswith("guest-"):
+        return GUEST_GRANTS
+    if user_id == room["hostId"]:
+        return HOST_GRANTS
+    rules = room.get("_permissions", {})
+    return rules.get(user_id, rules.get("", ROOM_GRANTS))
+
+
+def room_allows(room, user_id, action):
+    return bool(room and user_id in room["members"] and room_grants(room, user_id).get(action, False))
+
+
+async def update_permissions(room, actor, data):
+    if actor != room["hostId"]:
+        return json_response(403, {"error": "Only the room creator can change permissions."})
+    if "userId" not in data or "permissions" not in data:
+        return json_response(400, {"error": "Choose a participant or room defaults."})
+    target = data["userId"]
+    if target is None:
+        target = ""
+    elif not isinstance(target, str) or not target or target == actor or target not in room["members"]:
+        return json_response(400, {"error": "Choose another participant in this room."})
+    grants = data["permissions"]
+    if not (target and grants is None) and not (
+        isinstance(grants, dict) and grants.keys() == ROOM_GRANTS.keys()
+        and all(isinstance(value, bool) for value in grants.values())
+    ):
+        return json_response(400, {"error": "Invalid room permissions."})
+    revision = room.get("permissionsVersion", 0)
+    if data.get("version", revision) != revision:
+        return json_response(409, {"error": "Permissions changed. Reopen this panel to review them."})
+
+    before = {uid: room_grants(room, uid) for uid in room["members"]}
+    get_library().save_permissions(room, target, grants)
+    rules = room.setdefault("_permissions", {})
+    if grants is None:
+        rules.pop(target, None)
+    else:
+        rules[target] = grants
+    room["permissionsVersion"] = revision + 1
+    revoked_media = set()
+    revoked_voice = set()
+    for uid, old in before.items():
+        current = room_grants(room, uid)
+        if old["media"] and not current["media"]:
+            # Invalidate pending link lookups even if access is granted again.
+            change_membership_version(room, uid)
+            revoked_media.add(uid)
+        if old["voice"] and not current["voice"]:
+            revoked_voice.add(uid)
+    if uploads is not None and revoked_media:
+        uploads.revoke_pending(room["id"], revoked_media)
+    disconnected = set()
+    for client in clients.values():
+        uid = client["user"]["id"]
+        if uid in revoked_voice and client.get("roomId") == room["id"] and client.get("voice"):
+            client["voice"] = False
+            disconnected.add(uid)
+    state = room_state(room)
+    await broadcast_room(room, {"type": "room", "room": state})
+    if disconnected:
+        people = presence_list()
+        for uid in disconnected:
+            await broadcast({"type": "voice", "roomId": room["id"], "userId": uid,
+                             "joined": False, "people": people})
+    return json_response(200, {"room": state})
+
+
+def parse_schedule(data):
+    start = data.get("startAt")
+    if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start):
+        raise ValueError("Choose a start time.")
+    now = time.time()
+    if start < now + 5:
+        raise ValueError("Choose a start time in the future.")
+    if start > now + 366 * 86400:
+        raise ValueError("Choose a start time within the next year.")
+    repeat = data.get("repeat", "none")
+    if repeat not in ("none", "daily", "weekly"):
+        raise ValueError("Choose a valid repeat option.")
+    from_start = data.get("fromStart", True)
+    if not isinstance(from_start, bool):
+        raise ValueError("Invalid schedule.")
+    return {"startAt": float(start), "state": "pending", "repeat": repeat,
+            "offset": 0.0, "offsetVersion": 0}, from_start
+
+
+def apply_schedule(room, schedule, from_start):
+    lib = get_library()
+    position = 0.0 if from_start else float(current_playback(room)["position"] or 0)
+    schedule = {**schedule, "offset": position, "offsetVersion": room.get("sourceVersion", 0)}
+    previous = room.get("schedule") or {}
+    if previous.get("durationVersion") == room.get("sourceVersion", 0):
+        schedule.update(duration=previous.get("duration", 0), durationVersion=previous["durationVersion"])
+    room["playbackVersion"] = room.get("playbackVersion", 0) + 1
+    room["playback"] = {"paused": True, "position": position, "at": time.time(),
+                        "by": room["hostId"], "action": "seek"}
+    with lib.tx():
+        lib.save_schedule(room, schedule)
+        lib.save_room(room, bump=False)
+
+
+async def update_schedule(room, actor, data):
+    if actor != room["hostId"]:
+        return json_response(403, {"error": "Only the room creator can schedule playback."})
+    if not isinstance(data, dict) or "startAt" not in data:
+        return json_response(400, {"error": "Choose a start time."})
+    lib = get_library()
+    if data["startAt"] is None:
+        schedule = room.get("schedule")
+        if schedule and schedule["state"] == "running" and not room["members"]:
+            room["playbackVersion"] = room.get("playbackVersion", 0) + 1
+            room["playback"] = {"paused": True, "position": current_playback(room)["position"],
+                                "at": time.time(), "by": actor}
+        with lib.tx():
+            lib.save_schedule(room, None)
+            lib.save_room(room, bump=False)
+    else:
+        try:
+            schedule, from_start = parse_schedule(data)
+        except ValueError as error:
+            return json_response(400, {"error": str(error)})
+        if not room.get("source") and not lib.queue_items(room["id"]):
+            return json_response(400, {"error": "Add a video to this room before scheduling it."})
+        apply_schedule(room, schedule, from_start)
+        duration = data.get("duration")
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration):
+            lib.remember_duration(room, float(duration))
+    state = room_state(room)
+    await broadcast_room(room, {"type": "room", "room": state})
+    await publish_rooms()
+    return json_response(200, {"room": state})
+
+
 def room_state(room):
     members = []
     for user_id in room["members"]:
         profile = public_profile(user_id)
+        profile["permissions"] = room_grants(room, user_id)
+        profile["customPermissions"] = user_id in room.get("_permissions", {})
         members.append(profile)
     state = {
         **room_summary(room),
         "members": members,
+        "allowed": [public_profile(user_id) for user_id in room.get("allowed") or []],
+        "defaultPermissions": room_grants(room, ""),
+        "permissionsVersion": room.get("permissionsVersion", 0),
         "source": room.get("source"),
         "sourceVersion": room.get("sourceVersion", 0),
         "playback": current_playback(room),
+        "views": room_views(room),
         "messages": room["messages"][-40:],
     }
+    if library is not None:
+        queue = library.queue_state(room)
+        if queue is not None:
+            state["queue"] = queue
     if uploads is not None:
         upload = uploads.room_status(room)
         if upload:
@@ -446,8 +752,16 @@ def room_state(room):
     return state
 
 
-def room_list():
-    return [room_summary(room) for room in rooms.values()]
+def room_list(user_id=None):
+    hosts = profiles()
+    if user_id and str(user_id).startswith("guest-"):
+        room = user_room(user_id)
+        return [room_summary(room, hosts)] if room else []
+    return [
+        room_summary(room, hosts)
+        for room in reversed(rooms.values())
+        if user_id is None or can_see_room(room, user_id)
+    ]
 
 
 def user_room(user_id):
@@ -525,7 +839,13 @@ async def broadcast_room(room, payload):
 
 
 async def publish_rooms():
-    await broadcast({"type": "rooms", "rooms": room_list()})
+    seen = set()
+    for client in list(clients.values()):
+        user_id = client["user"]["id"]
+        if user_id in seen:
+            continue
+        seen.add(user_id)
+        await send_to_user(user_id, {"type": "rooms", "rooms": room_list(user_id)})
     await broadcast({"type": "presence", "people": presence_list()})
 
 
@@ -533,8 +853,9 @@ def set_client_room(user_id, room_id, title=""):
     for client in clients.values():
         if client["user"]["id"] == user_id:
             client["roomId"] = room_id or ""
-            if title:
-                client["watching"] = title
+            client["watching"] = title
+            if not room_id:
+                client["voice"] = False
 
 
 def leave_room(user_id, room_id=None):
@@ -542,20 +863,18 @@ def leave_room(user_id, room_id=None):
     if not room or user_id not in room["members"]:
         return None
     room["members"] = [member for member in room["members"] if member != user_id]
+    (room.get("_views") or {}).pop(user_id, None)
     change_membership_version(room, user_id)
     set_client_room(user_id, "", "")
-    for client in clients.values():
-        if client["user"]["id"] == user_id:
-            client["watching"] = ""
-            client["voice"] = False
-    if not room["members"]:
-        rooms.pop(room["id"], None)
-        if uploads is not None:
-            uploads.room_closed(room["id"])
-        return None
-    if room["hostId"] == user_id:
-        room["hostId"] = room["members"][0]
-    return room
+    scheduled = (room.get("schedule") or {}).get("state") == "running"
+    if not room["members"] and not scheduled:
+        position = current_playback(room)["position"]
+        room["playbackVersion"] = room.get("playbackVersion", 0) + 1
+        room["playback"] = {"paused": True, "position": position, "at": time.time(), "by": user_id}
+    if library is not None:
+        with library.tx():
+            library.save_room(room, bump=False)
+    return room if room["members"] else None
 
 
 async def delayed_leave(user_id):
@@ -584,6 +903,22 @@ async def handle_api(method, path, headers, body):
         return json_response(200, {"ok": True})
     if path == "/health":
         return json_response(200, {"ok": True})
+
+    if path == "/guest" and method == "POST":
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            return json_response(400, {"error": "Invalid request"})
+        room_id = str(data.get("roomId") or "").strip()
+        name = " ".join(str(data.get("name") or "").split())
+        if not re.fullmatch(r"[A-Za-z0-9]+", room_id) or room_id not in rooms:
+            return json_response(404, {"error": "That room is gone"})
+        if not 2 <= len(name) <= 24 or any(ord(char) < 32 for char in name):
+            return json_response(400, {"error": "Choose a name between 2 and 24 characters."})
+        token = secrets.token_urlsafe(24)
+        guest_id = "guest-" + secrets.token_hex(8)
+        GUESTS[token] = {"id": guest_id, "name": name, "roomId": room_id}
+        return json_response(201, {"token": token, "userId": guest_id, "name": name, "roomId": room_id})
 
     if path == "/register" and method == "POST":
         try:
@@ -619,7 +954,7 @@ async def handle_api(method, path, headers, body):
         save_json(PROFILES_PATH, stored)
         return json_response(201, {"ok": True, "profile": public_profile(user_id, username)})
 
-    user = user_from_token(bearer(headers))
+    user = await asyncio.to_thread(user_from_token, bearer(headers))
     if path.startswith("/avatar/") and method == "GET":
         user_id = path.split("/", 2)[2]
         avatar = AVATARS / f"{user_id}.jpg"
@@ -629,6 +964,20 @@ async def handle_api(method, path, headers, body):
 
     if not user:
         return json_response(401, {"error": "Sign in first"})
+
+    if user.get("guest"):
+        join = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/(join|leave)", path)
+        info = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/library-info", path)
+        allowed = (
+            (path == "/me" and method == "GET")
+            or (join and join.group(1) == user["roomId"] and method == "POST")
+            or (info and info.group(1) == user["roomId"] and method == "GET")
+        )
+        if not allowed:
+            return json_response(403, {"error": "Guests can only watch this room."})
+
+    if path == "/library" or path.startswith("/library/") or re.fullmatch(r"/rooms/[A-Za-z0-9]+/queue", path):
+        return await get_library().api(method, path, headers, body, user)
 
     if path == "/me" and method == "GET":
         return json_response(200, public_profile(user["id"], user["username"]))
@@ -786,7 +1135,37 @@ async def handle_api(method, path, headers, body):
         return json_response(200, {"messages": messages()[-80:]})
 
     if path == "/rooms" and method == "GET":
-        return json_response(200, {"rooms": room_list()})
+        return json_response(200, {"rooms": room_list(user["id"])})
+
+    info_match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/library-info", path)
+    if info_match and method == "GET":
+        room = rooms.get(info_match.group(1))
+        if not room or user["id"] not in room["members"]:
+            return json_response(403, {"error": "Join the room first"})
+        source = room.get("source") or {}
+        if source.get("kind") != "library" or not source.get("itemId"):
+            return json_response(404, {"error": "This room has no library video"})
+        try:
+            token = await asyncio.to_thread(cached_admin_token)
+            status, item = await asyncio.to_thread(jellyfin, f"/Items/{source['itemId']}?Fields=MediaStreams,MediaSources", "GET", None, token)
+        except Exception:
+            return json_response(502, {"error": "Could not open that video."})
+        if status != 200 or not item:
+            return json_response(404, {"error": "Could not open that video."})
+        streams = item.get("MediaStreams") or []
+        video = next((entry for entry in streams if entry.get("Type") == "Video"), {})
+        source_id = ((item.get("MediaSources") or [{}])[0] or {}).get("Id") or source["itemId"]
+        return json_response(200, {
+            "itemId": source["itemId"],
+            "sourceId": source_id,
+            "height": int(video.get("Height") or item.get("Height") or 0),
+            "duration": (item.get("RunTimeTicks") or 0) / 10_000_000,
+            "subtitles": [
+                {"index": entry.get("Index"), "label": entry.get("DisplayTitle") or entry.get("Language") or "Subtitle",
+                 "preferred": bool(entry.get("IsDefault") or entry.get("IsForced"))}
+                for entry in streams if entry.get("Type") == "Subtitle"
+            ],
+        })
 
     if path == "/rooms" and method == "POST":
         try:
@@ -797,6 +1176,12 @@ async def handle_api(method, path, headers, body):
         link = str(data.get("url") or "").strip()
         if len(name) < 2:
             return json_response(400, {"error": "Room name must be at least 2 characters"})
+        schedule = None
+        if data.get("startAt") is not None:
+            try:
+                schedule, _ = parse_schedule(data)
+            except ValueError as error:
+                return json_response(400, {"error": str(error)})
         source = None
         if link:
             try:
@@ -805,9 +1190,12 @@ async def handle_api(method, path, headers, body):
                 return json_response(400, {"error": str(error)})
             except Exception:
                 return json_response(400, {"error": "Could not open that video link."})
-        current = user_room(user["id"])
-        left = leave_room(user["id"], current["id"]) if current else None
         room_id = f"{time.time_ns():x}"
+        private = bool(data.get("private"))
+        try:
+            allowed = parse_allowed(data, user["id"]) if private else []
+        except ValueError as error:
+            return json_response(400, {"error": str(error)})
         room = {
             "id": room_id,
             "name": name,
@@ -818,7 +1206,15 @@ async def handle_api(method, path, headers, body):
             "playbackVersion": 0,
             "playback": {"paused": True, "position": 0, "at": time.time(), "by": user["id"]},
             "messages": [],
+            "private": private,
+            "allowed": allowed,
         }
+        get_library().create_room(room)
+        get_library().save_access(room)
+        if schedule:
+            apply_schedule(room, schedule, True)
+        current = user_room(user["id"])
+        left = leave_room(user["id"], current["id"]) if current else None
         rooms[room_id] = room
         set_client_room(user["id"], room_id, (source or {}).get("title") or name)
         if left:
@@ -826,21 +1222,34 @@ async def handle_api(method, path, headers, body):
         await publish_rooms()
         return json_response(201, {"room": room_state(room)})
 
-    room_match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/(join|leave|source|close)", path)
+    room_match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/(join|leave|source|close|permissions|schedule|access)", path)
     if room_match and method == "POST":
         room = rooms.get(room_match.group(1))
         action = room_match.group(2)
         if not room:
             return json_response(404, {"error": "That room is gone"})
         if action == "join":
+            if user.get("guest"):
+                if user.get("roomId") != room["id"]:
+                    return json_response(403, {"error": "This guest link is for another room."})
+            elif not can_see_room(room, user["id"]):
+                return json_response(403, {"error": "This room is private"})
             cancel_leave(user["id"])
             current = user_room(user["id"])
             left = None
             if current and current["id"] != room["id"]:
                 left = leave_room(user["id"], current["id"])
+            source = room.get("source") or {}
+            if source.get("kind") == "upload" and (
+                uploads is None or not uploads.asset_source(room, source["uploadId"])
+            ):
+                set_room_source(room, None, room["hostId"])
             if user["id"] not in room["members"]:
                 room["members"].append(user["id"])
                 change_membership_version(room, user["id"])
+                if library is not None:
+                    with library.tx():
+                        library.save_room(room, bump=False)
             title = (room.get("source") or {}).get("title") or room["name"]
             set_client_room(user["id"], room["id"], title)
             if left:
@@ -848,18 +1257,42 @@ async def handle_api(method, path, headers, body):
             await broadcast_room(room, {"type": "room", "room": room_state(room)})
             await publish_rooms()
             return json_response(200, {"room": room_state(room)})
-        if user["id"] not in room["members"]:
-            return json_response(403, {"error": "Join the room first"})
-        if action == "leave":
-            left = leave_room(user["id"], room["id"])
-            if left:
-                await broadcast_room(left, {"type": "room", "room": room_state(left)})
+        if action == "schedule":
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return json_response(400, {"error": "Invalid request"})
+            return await update_schedule(room, user["id"], data)
+        if action == "access":
+            if room["hostId"] != user["id"]:
+                return json_response(403, {"error": "Only the creator can change who can join"})
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+                private = bool(data.get("private"))
+                allowed = parse_allowed(data, user["id"]) if private else []
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return json_response(400, {"error": "Invalid request"})
+            except ValueError as error:
+                return json_response(400, {"error": str(error)})
+            room["private"] = private
+            room["allowed"] = allowed
+            get_library().save_access(room)
+            if private:
+                allowed_ids = set(allowed)
+                for member in list(room["members"]):
+                    if member in allowed_ids:
+                        continue
+                    leave_room(member, room["id"])
+                    await send_to_user(member, {"type": "room-closed", "roomId": room["id"], "reason": "access"})
+            await broadcast_room(room, {"type": "room", "room": room_state(room)})
             await publish_rooms()
-            return json_response(200, {"ok": True})
+            return json_response(200, {"room": room_state(room)})
         if action == "close":
             if room["hostId"] != user["id"]:
-                return json_response(403, {"error": "Only the host can close this room"})
+                return json_response(403, {"error": "Only the creator can delete this room"})
             members = list(room["members"])
+            if library is not None:
+                library.room_closed(room, explicit=True)
             rooms.pop(room["id"], None)
             if uploads is not None:
                 uploads.room_closed(room["id"])
@@ -868,12 +1301,24 @@ async def handle_api(method, path, headers, body):
             await broadcast({"type": "room-closed", "roomId": room["id"]})
             await publish_rooms()
             return json_response(200, {"ok": True})
+        if user["id"] not in room["members"]:
+            return json_response(403, {"error": "Join the room first"})
+        if action == "leave":
+            left = leave_room(user["id"], room["id"])
+            if left:
+                await broadcast_room(left, {"type": "room", "room": room_state(left)})
+            await publish_rooms()
+            return json_response(200, {"ok": True})
         try:
             data = json.loads(body.decode("utf-8") or "{}")
         except json.JSONDecodeError:
             return json_response(400, {"error": "Invalid request"})
         if not isinstance(data, dict):
             return json_response(400, {"error": "Invalid request"})
+        if action == "permissions":
+            return await update_permissions(room, user["id"], data)
+        if not room_allows(room, user["id"], "media"):
+            return json_response(403, {"error": "The host has restricted media changes."})
         link = str(data.get("url") or "").strip()
         item_id = str(data.get("itemId") or "").strip()
         title = str(data.get("title") or "").strip()[:80]
@@ -903,7 +1348,7 @@ async def handle_api(method, path, headers, body):
         if rooms.get(room["id"]) is not room:
             return json_response(404, {"error": "That room is gone"})
         if (
-            user["id"] not in room["members"]
+            not room_allows(room, user["id"], "media")
             or room.get("_membershipVersions", {}).get(user["id"], 0) != membership
         ):
             return json_response(403, {"error": "Join the room first"})
@@ -924,12 +1369,12 @@ async def handle_api(method, path, headers, body):
     return json_response(404, {"error": "Not found"})
 
 
-def open_upstream(url, range_header=None):
+def open_upstream(url, range_header=None, timeout=20):
     headers = {"User-Agent": "WatchRoom/1.0"}
     if range_header:
         headers["Range"] = range_header
     request = urllib.request.Request(url, headers=headers)
-    return urllib.request.urlopen(request, timeout=20)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 def rewrite_playlist(text, base_url, room_id, token):
@@ -965,6 +1410,161 @@ def ffmpeg_command():
     return None
 
 
+async def stop_container_transcode(command, marker):
+    # docker exec dying does not stop ffmpeg inside the Jellyfin container.
+    if not command or command[0] != "docker" or not marker:
+        return
+    killer = await asyncio.create_subprocess_exec(
+        "docker", "exec", "watch-jellyfin", "sh", "-c",
+        "self=$$; for p in /proc/[0-9]*; do "
+        "pid=${p#/proc/}; [ \"$pid\" = \"$self\" ] && continue; "
+        "cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null) || continue; "
+        "case \"$cmd\" in *\"$1\"*) kill -9 \"$pid\" ;; esac; "
+        "done",
+        "stop-transcode", marker,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await killer.wait()
+
+
+async def end_transcode(proc, command, marker):
+    if proc is not None:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        # asyncio's wait() never returns while unread stdout is buffered.
+        proc._transport.close()
+        try:
+            await asyncio.wait_for(proc.wait(), 5)
+        except asyncio.TimeoutError:
+            pass
+    await stop_container_transcode(command, marker)
+
+
+def safe_ffmpeg_error(raw):
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    text = re.sub(r"https?://\S+", "<url>", text)
+    return " ".join(text.split())[:240]
+
+
+async def start_transcode(args, command, marker):
+    last_error = ""
+    for _attempt in range(2):
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        errors = []
+
+        async def drain(process=proc, bucket=errors):
+            try:
+                while True:
+                    chunk = await process.stderr.read(4096)
+                    if not chunk:
+                        break
+                    bucket.append(chunk)
+                    if sum(len(part) for part in bucket) > 8000:
+                        del bucket[:-2]
+            except (ConnectionError, asyncio.CancelledError):
+                pass
+
+        reader = asyncio.create_task(drain())
+        try:
+            first = await asyncio.wait_for(proc.stdout.read(64 * 1024), 25)
+        except asyncio.TimeoutError:
+            first = b""
+        if first:
+            proc._watch_errors = errors
+            proc._watch_stderr = reader
+            return first, proc, ""
+        await end_transcode(proc, command, marker)
+        reader.cancel()
+        last_error = safe_ffmpeg_error(b"".join(errors))
+    return b"", None, last_error
+
+
+class UpstreamProxy(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        pass
+
+    def do_HEAD(self):
+        self.serve_upstream(False)
+
+    def do_GET(self):
+        self.serve_upstream(True)
+
+    def serve_upstream(self, send_body):
+        if self.path != self.server.watch_path:
+            self.send_error(404)
+            return
+        source = self.server.watch_url
+        try:
+            upstream = open_upstream(source, self.headers.get("Range"), timeout=60)
+            final = upstream.geturl()
+            parse_public_url(final)
+            if urllib.parse.urlparse(final).hostname != urllib.parse.urlparse(source).hostname:
+                raise ValueError("redirect")
+        except Exception:
+            self.send_error(502)
+            return
+        status = getattr(upstream, "status", 200) or 200
+        self.send_response(status)
+        for key in ("Content-Type", "Content-Length", "Content-Range"):
+            value = upstream.headers.get(key)
+            if value:
+                self.send_header(key, value)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if send_body:
+            try:
+                while True:
+                    chunk = upstream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+        upstream.close()
+
+
+async def ffmpeg_listen_host(command):
+    if not command or command[0] != "docker":
+        return "127.0.0.1"
+    proc = await asyncio.create_subprocess_exec(
+        "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}", command[3],
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    out, _ = await proc.communicate()
+    return out.decode().strip()
+
+
+def start_upstream_proxy(url, listen_host):
+    server = ThreadingHTTPServer((listen_host, 0), UpstreamProxy)
+    server.daemon_threads = True
+    server.watch_url = url
+    server.watch_path = "/" + secrets.token_hex(16)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    return server, f"http://{host}:{port}{server.watch_path}"
+
+
+def stop_upstream_proxy(server):
+    if not server:
+        return
+    server.shutdown()
+    server.server_close()
+
+
 async def stream_transcode(writer, url, quality, start_text):
     command = ffmpeg_command()
     if not command:
@@ -977,28 +1577,61 @@ async def stream_transcode(writer, url, quality, start_text):
     except ValueError:
         start = 0.0
     try:
-        upstream = await asyncio.to_thread(open_upstream, url)
+        upstream = await asyncio.to_thread(open_upstream, url, "bytes=0-0")
         final = upstream.geturl()
-        parse_public_url(final)
         upstream.close()
+        await asyncio.to_thread(parse_public_url, final)
     except Exception:
         writer.write(json_response(502, {"error": "Could not open that video link."}))
         await writer.drain()
         return
+    marker = "watchtx" + secrets.token_hex(8)
+    input_args = []
+    input_url = final
+    proxy = None
+    proc = None
+    if final.startswith("http://") or final.startswith("https://"):
+        # The converter runs beside Jellyfin and has to fetch the file itself.
+        # Serve that file from this host, which already reads the link with ranges.
+        listen = await ffmpeg_listen_host(command)
+        if listen:
+            try:
+                proxy, input_url = await asyncio.to_thread(start_upstream_proxy, final, listen)
+            except OSError:
+                proxy = None
+                input_url = final
+        # A remote seek can stall before the first frame. Reconnect instead of
+        # sitting silent until the player gives up.
+        input_args = [
+            "-reconnect", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "2",
+            "-rw_timeout", "15000000",
+        ]
     args = command + [
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
+        *input_args,
         "-ss",
         f"{start:.3f}",
         "-i",
-        final,
+        input_url,
+        "-flush_packets",
+        "1",
+        "-metadata",
+        f"comment={marker}",
         "-vf",
         f"scale=-2:'min({height},ih)'",
         "-c:v",
         "libx264",
+        "-threads",
+        "4",
         "-preset",
-        "veryfast",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
         "-pix_fmt",
         "yuv420p",
         "-maxrate",
@@ -1017,34 +1650,47 @@ async def stream_transcode(writer, url, quality, start_text):
         "mp4",
         "pipe:1",
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    writer.write(
-        (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: video/mp4\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("utf-8")
-    )
-    await writer.drain()
     try:
-        while True:
-            chunk = await proc.stdout.read(64 * 1024)
-            if not chunk:
-                break
-            writer.write(chunk)
+        first, proc, detail = await start_transcode(args, command, marker)
+        if not first:
+            print("Transcode produced no video:", detail or "no ffmpeg output", flush=True)
+            writer.write(json_response(502, {"error": "Could not convert this video."}))
+            try:
+                await writer.drain()
+            except (ConnectionError, ConnectionResetError, asyncio.CancelledError):
+                pass
+            return
+        writer.write(
+            (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: video/mp4\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("utf-8")
+        )
+        writer.write(first)
+        try:
             await writer.drain()
-    except (ConnectionError, ConnectionResetError, asyncio.CancelledError):
-        pass
+            while True:
+                chunk = await proc.stdout.read(64 * 1024)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        except (ConnectionError, ConnectionResetError, asyncio.CancelledError):
+            pass
+        except RuntimeError as error:
+            # A dropped phone can close the socket while drain is already waiting.
+            if "already awaited" not in str(error):
+                raise
     finally:
-        if proc.returncode is None:
-            proc.kill()
-        await proc.wait()
+        try:
+            if proc is not None:
+                await end_transcode(proc, command, marker)
+                proc._watch_stderr.cancel()
+        finally:
+            await asyncio.to_thread(stop_upstream_proxy, proxy)
 
 
 def stream_path(room_id, token, target=None):
@@ -1054,6 +1700,102 @@ def stream_path(room_id, token, target=None):
     return path
 
 
+def open_jellyfin_media(path, range_header=None):
+    token = cached_admin_token()
+    joiner = "&" if "?" in path else "?"
+    url = f"{JELLYFIN}{path}{joiner}api_key={urllib.parse.quote(token)}"
+    request = urllib.request.Request(url, headers={"Range": range_header} if range_header else {})
+    try:
+        return urllib.request.urlopen(request, timeout=30)
+    except urllib.error.HTTPError as error:
+        return error
+
+
+async def handle_library_media(writer, method, match, headers, query):
+    if method not in ("GET", "HEAD"):
+        writer.write(json_response(405, {"error": "Method not allowed"}))
+        await writer.drain()
+        return
+    token = bearer(headers) or query_value(query, "token")
+    user = await asyncio.to_thread(user_from_token, token)
+    room = rooms.get(match.group(1))
+    source = (room or {}).get("source") or {}
+    if not user or not room or user["id"] not in room["members"] or source.get("kind") != "library" or not source.get("itemId"):
+        writer.write(json_response(401, {"error": "Join the room first"}))
+        await writer.drain()
+        return
+    item_id = source["itemId"]
+    kind = match.group(2)
+    if kind.startswith("subtitles/"):
+        index = kind.split("/", 1)[1]
+        try:
+            admin = await asyncio.to_thread(cached_admin_token)
+            status, item = await asyncio.to_thread(
+                jellyfin, f"/Items/{item_id}?Fields=MediaSources", "GET", None, admin
+            )
+        except Exception:
+            writer.write(json_response(502, {"error": "Could not open that subtitle."}))
+            await writer.drain()
+            return
+        source_id = ((item or {}).get("MediaSources") or [{}])[0].get("Id") or item_id
+        upstream_path = f"/Videos/{item_id}/{source_id}/Subtitles/{index}/Stream.vtt"
+    else:
+        quality = query_value(query, "quality") or "original"
+        if quality == "original":
+            upstream_path = f"/Videos/{item_id}/stream.mp4?Static=true"
+        elif quality in ("1080", "720", "480", "360"):
+            bitrate = {"1080": 8000000, "720": 4000000, "480": 1500000, "360": 800000}[quality]
+            height = int(quality)
+            width = {1080: 1920, 720: 1280, 480: 854, 360: 640}[height]
+            start = int(float(query_value(query, "start") or 0) * 10_000_000)
+            upstream_path = (
+                f"/Videos/{item_id}/stream.mp4?Static=false&VideoCodec=h264&AudioCodec=aac"
+                f"&VideoBitrate={bitrate}&AudioBitrate=128000&MaxStreamingBitrate={bitrate}"
+                f"&MaxWidth={width}&MaxHeight={height}&StartTimeTicks={start}&MediaSourceId={item_id}"
+            )
+        else:
+            writer.write(json_response(400, {"error": "Unknown quality"}))
+            await writer.drain()
+            return
+    try:
+        upstream = await asyncio.to_thread(open_jellyfin_media, upstream_path, headers.get("range"))
+    except Exception:
+        writer.write(json_response(502, {"error": "Could not open that video."}))
+        await writer.drain()
+        return
+    status = getattr(upstream, "status", None) or getattr(upstream, "code", 502)
+    if status not in (200, 206):
+        writer.write(json_response(502, {"error": "Could not open that video."}))
+        await writer.drain()
+        upstream.close()
+        return
+    reason = "Partial Content" if status == 206 else "OK"
+    parts = [
+        f"HTTP/1.1 {status} {reason}",
+        f"Content-Type: {upstream.headers.get('Content-Type') or 'application/octet-stream'}",
+        "Accept-Ranges: bytes",
+        "Cache-Control: no-cache",
+        "Access-Control-Allow-Origin: *",
+        "Connection: close",
+    ]
+    if upstream.headers.get("Content-Length"):
+        parts.append(f"Content-Length: {upstream.headers.get('Content-Length')}")
+    if upstream.headers.get("Content-Range"):
+        parts.append(f"Content-Range: {upstream.headers.get('Content-Range')}")
+    writer.write(("\r\n".join(parts) + "\r\n\r\n").encode("utf-8"))
+    try:
+        await writer.drain()
+        if method == "GET":
+            while True:
+                chunk = await asyncio.to_thread(upstream.read, 64 * 1024)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+    finally:
+        upstream.close()
+
+
 async def handle_stream(writer, method, path, headers, query):
     match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/stream", path)
     if not match or method not in ("GET", "HEAD"):
@@ -1061,7 +1803,7 @@ async def handle_stream(writer, method, path, headers, query):
         await writer.drain()
         return
     token = bearer(headers) or query_value(query, "token")
-    user = user_from_token(token)
+    user = await asyncio.to_thread(user_from_token, token)
     room = rooms.get(match.group(1))
     if not user or not room or user["id"] not in room["members"]:
         writer.write(json_response(401, {"error": "Join the room first"}))
@@ -1074,7 +1816,7 @@ async def handle_stream(writer, method, path, headers, query):
         return
     target = query_value(query, "u") or source["url"]
     try:
-        parsed = parse_public_url(target)
+        parsed = await asyncio.to_thread(parse_public_url, target)
         source_host = urllib.parse.urlparse(source["url"]).hostname
         if parsed.hostname != source_host:
             raise ValueError("That link is not part of this room.")
@@ -1122,7 +1864,7 @@ async def handle_stream(writer, method, path, headers, query):
     try:
         upstream = await asyncio.to_thread(open_upstream, target, headers.get("range"))
         final = upstream.geturl()
-        parse_public_url(final)
+        await asyncio.to_thread(parse_public_url, final)
     except Exception:
         writer.write(json_response(502, {"error": "Could not open that video link."}))
         await writer.drain()
@@ -1144,17 +1886,49 @@ async def handle_stream(writer, method, path, headers, query):
     if upstream.headers.get("Content-Range"):
         parts.append(f"Content-Range: {upstream.headers.get('Content-Range')}")
     writer.write(("\r\n".join(parts) + "\r\n\r\n").encode("utf-8"))
-    await writer.drain()
-    if method == "GET":
-        try:
+    origin = 0
+    end = None
+    found = re.fullmatch(r"bytes (\d+)-(\d+)/\S+", (upstream.headers.get("Content-Range") or "").strip())
+    if status == 206 and found:
+        origin, end = int(found.group(1)), int(found.group(2))
+    sent = 0
+    retries = 0
+    try:
+        await writer.drain()
+        if method == "GET":
             while True:
-                chunk = await asyncio.to_thread(upstream.read, 64 * 1024)
+                try:
+                    chunk = await asyncio.to_thread(upstream.read1, 64 * 1024)
+                except (TimeoutError, OSError):
+                    # A slow remote read used to abort the whole movie.
+                    upstream.close()
+                    if retries >= 4 or (status == 206 and not found):
+                        break
+                    retries += 1
+                    nxt = origin + sent
+                    if end is not None and nxt > end:
+                        break
+                    resume = f"bytes={nxt}-" + ("" if end is None else str(end))
+                    try:
+                        upstream = await asyncio.to_thread(open_upstream, target, resume)
+                        if getattr(upstream, "status", 200) != 206:
+                            upstream.close()
+                            break
+                        await asyncio.to_thread(parse_public_url, upstream.geturl())
+                    except Exception:
+                        break
+                    continue
                 if not chunk:
                     break
+                retries = 0
+                sent += len(chunk)
                 writer.write(chunk)
                 await writer.drain()
-        except (ConnectionError, ConnectionResetError, asyncio.CancelledError):
-            pass
+    except (ConnectionError, ConnectionResetError, asyncio.CancelledError):
+        pass
+    except RuntimeError as error:
+        if "already awaited" not in str(error):
+            raise
     upstream.close()
 
 
@@ -1205,7 +1979,7 @@ async def handle_ws(reader, writer, headers, query):
         for part in query.split("&"):
             if part.startswith("token="):
                 token = urllib.parse.unquote(part.split("=", 1)[1])
-    user = user_from_token(token)
+    user = await asyncio.to_thread(user_from_token, token)
     profile = public_profile(user["id"], user["username"]) if user else None
     if not user or not profile["complete"]:
         writer.write(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
@@ -1254,7 +2028,7 @@ async def handle_ws(reader, writer, headers, query):
         "connectionId": client_id,
         "you": profile,
         "people": presence_list(),
-        "rooms": room_list(),
+        "rooms": room_list(user["id"]),
         "friends": friends_payload(user["id"]),
         "room": room_state(current) if current else None,
     }, ensure_ascii=False))
@@ -1276,11 +2050,21 @@ async def handle_ws(reader, writer, headers, query):
                 data = json.loads(payload)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(data, dict):
+                continue
             kind = data.get("type")
             room = user_room(user["id"])
+            if kind in ("playback", "chat", "react", "voice", "signal"):
+                if not room or data.get("roomId", room["id"]) != room["id"]:
+                    continue
+                action = "voice" if kind == "signal" else "chat" if kind == "react" else kind
+                if not room_allows(room, user["id"], action):
+                    await ws_send(writer, json.dumps({"type": "permission-denied", "roomId": room["id"],
+                                                     "action": action}))
+                    continue
             if kind == "chat":
                 text = str(data.get("text") or "").strip()[:400]
-                if not text or not room:
+                if not text:
                     continue
                 profile = public_profile(user["id"], user["username"])
                 message = {
@@ -1292,17 +2076,66 @@ async def handle_ws(reader, writer, headers, query):
                     "text": text,
                     "at": int(time.time()),
                 }
+                reply_id = str(data.get("replyTo") or "")
+                original = next((item for item in room["messages"] if str(item.get("id")) == reply_id), None) if reply_id else None
+                if original:
+                    message["reply"] = {
+                        "id": str(original["id"]),
+                        "name": str(original.get("name") or "")[:40],
+                        "text": str(original.get("text") or "")[:140],
+                    }
+                if library is not None:
+                    library.save_message(room["id"], message)
                 room["messages"].append(message)
                 room["messages"] = room["messages"][-80:]
-                await broadcast_room(room, {"type": "chat", "message": message})
+                await broadcast_room(room, {"type": "chat", "roomId": room["id"], "message": message})
+            elif kind == "react":
+                emoji = str(data.get("emoji") or "")
+                message_id = str(data.get("messageId") or "")
+                if emoji not in CHAT_REACTIONS or not message_id:
+                    continue
+                message = next((item for item in room["messages"] if str(item.get("id")) == message_id), None)
+                if not message:
+                    continue
+                reactions = message.setdefault("reactions", {})
+                people = [uid for uid in reactions.get(emoji, []) if uid != user["id"]]
+                if user["id"] not in reactions.get(emoji, []):
+                    people.append(user["id"])
+                if people:
+                    reactions[emoji] = people
+                else:
+                    reactions.pop(emoji, None)
+                if library is not None:
+                    library.update_message(room["id"], message)
+                await broadcast_room(room, {"type": "reaction", "roomId": room["id"], "messageId": message_id, "reactions": reactions})
+            elif kind == "duration":
+                duration = data.get("duration")
+                if (room and library is not None and room.get("schedule")
+                        and (room_allows(room, user["id"], "playback") or room_allows(room, user["id"], "media"))
+                        and data.get("roomId") == room["id"]
+                        and data.get("sourceVersion") == room.get("sourceVersion", 0)
+                        and isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                        and math.isfinite(duration)):
+                    library.remember_duration(room, float(duration))
             elif kind == "watch":
                 clients[client_id]["watching"] = str(data.get("title") or "")[:80]
                 await broadcast({"type": "presence", "people": presence_list()})
+            elif kind == "progress":
+                if not room or data.get("roomId", room["id"]) != room["id"]:
+                    continue
+                try:
+                    position = float(data.get("position") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(position):
+                    continue
+                room.setdefault("_views", {})[user["id"]] = {
+                    "position": max(0.0, position),
+                    "paused": bool(data.get("paused")),
+                    "at": time.time(),
+                }
+                await publish_views(room)
             elif kind == "playback":
-                if not room:
-                    continue
-                if "roomId" in data and data.get("roomId") != room["id"]:
-                    continue
                 if "sourceVersion" in data and data.get("sourceVersion") != room.get("sourceVersion", 0):
                     continue
                 try:
@@ -1312,6 +2145,7 @@ async def handle_ws(reader, writer, headers, query):
                 if not math.isfinite(position):
                     continue
                 position = max(0, position)
+                was_paused = room["playback"]["paused"]
                 room["playbackVersion"] = room.get("playbackVersion", 0) + 1
                 room["playback"] = {
                     "paused": bool(data.get("paused")),
@@ -1323,6 +2157,8 @@ async def handle_ws(reader, writer, headers, query):
                     "action": "seek" if data.get("action") == "seek" else "playback",
                     "clientSeq": data.get("clientSeq") if isinstance(data.get("clientSeq"), int) else None,
                 }
+                if library is not None:
+                    library.save_playback(room)
                 await broadcast_room(room, {
                     "type": "playback",
                     "roomId": room["id"],
@@ -1333,6 +2169,8 @@ async def handle_ws(reader, writer, headers, query):
                         "version": room["playbackVersion"],
                     },
                 })
+                if was_paused != room["playback"]["paused"] or room["playback"]["action"] == "seek":
+                    await publish_rooms()
             elif kind == "voice":
                 clients[client_id]["voice"] = bool(data.get("joined"))
                 await broadcast({
@@ -1344,9 +2182,11 @@ async def handle_ws(reader, writer, headers, query):
                 })
             elif kind == "signal":
                 target = str(data.get("to") or "")
-                packet = {"type": "signal", "from": user["id"], "data": data.get("data")}
+                if not clients[client_id]["voice"] or not room_allows(room, target, "voice"):
+                    continue
+                packet = {"type": "signal", "roomId": room["id"], "from": user["id"], "data": data.get("data")}
                 for other_id, other in list(clients.items()):
-                    if other["user"]["id"] == target and room and other.get("roomId") == room["id"]:
+                    if other["user"]["id"] == target and other["voice"] and other.get("roomId") == room["id"]:
                         try:
                             await ws_send(other["writer"], json.dumps(packet, ensure_ascii=False))
                         except Exception:
@@ -1410,8 +2250,35 @@ async def handle(reader, writer):
         await handle_ws(reader, writer, headers, query)
         return
 
+    if re.fullmatch(r"/rooms/[A-Za-z0-9]+/subtitles", path):
+        if method == "OPTIONS":
+            response = json_response(200, {"ok": True})
+        else:
+            user = await asyncio.to_thread(user_from_token, bearer(headers))
+            if not user:
+                response = json_response(401, {"error": "Sign in first"})
+            else:
+                import link_subtitles
+                response = await link_subtitles.handle(sys.modules[__name__], method, path, body, user, query)
+        writer.write(response)
+        await writer.drain()
+        writer.close()
+        return
+
+    library_stream = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/library/(stream|subtitles/\d+)", path)
+    if library_stream:
+        try:
+            await handle_library_media(writer, method, library_stream, headers, query)
+        except (ConnectionError, ConnectionResetError, asyncio.CancelledError, TimeoutError, OSError):
+            pass
+        writer.close()
+        return
+
     if path.endswith("/stream"):
-        await handle_stream(writer, method, path, headers, query)
+        try:
+            await handle_stream(writer, method, path, headers, query)
+        except (ConnectionError, ConnectionResetError, asyncio.CancelledError, TimeoutError, OSError):
+            pass
         writer.close()
         return
 
@@ -1426,6 +2293,7 @@ async def main():
         get_uploads().start()
     except Exception as error:
         print(f"Upload service could not start: {type(error).__name__}: {error}", flush=True)
+    get_library().start()
     server = await asyncio.start_server(handle, HOST, PORT)
     async with server:
         await server.serve_forever()
