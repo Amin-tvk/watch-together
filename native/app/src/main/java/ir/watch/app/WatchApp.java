@@ -5,7 +5,7 @@ import android.app.Application;
 import org.json.JSONObject;
 
 public class WatchApp extends Application {
-    static final String BASE = "https://212.80.24.140:8443";
+    static final String BASE = "https://watch.example.com";
 
     String token = "";
     String userId = "";

@@ -60,7 +60,9 @@ final class WatchSocket {
     private void run() {
         try {
             SSLSocketFactory factory = HttpsURLConnection.getDefaultSSLSocketFactory();
-            SSLSocket ssl = (SSLSocket) factory.createSocket("212.80.24.140", 8443);
+            java.net.URL base = new java.net.URL(WatchApp.BASE);
+            int port = base.getPort() > 0 ? base.getPort() : 443;
+            SSLSocket ssl = (SSLSocket) factory.createSocket(base.getHost(), port);
             ssl.startHandshake();
             socket = ssl;
             output = ssl.getOutputStream();
@@ -69,7 +71,7 @@ final class WatchSocket {
             random.nextBytes(nonce);
             String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
             String request = "GET /ws HTTP/1.1\r\n"
-                + "Host: 212.80.24.140:8443\r\n"
+                + "Host: " + base.getHost() + (base.getPort() > 0 ? ":" + base.getPort() : "") + "\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"

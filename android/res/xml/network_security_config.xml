@@ -1,14 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false">
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
+            <certificates src="user" />
         </trust-anchors>
     </base-config>
-    <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="false">212.80.24.140</domain>
-        <trust-anchors>
-            <certificates src="@raw/watch_ca" />
-        </trust-anchors>
-    </domain-config>
 </network-security-config>

@@ -5,16 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#000000" />
   <title>Download Watch</title>
-  <link rel="stylesheet" href="styles.css?v=flix5" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="styles.css?v=app-20261228" />
 </head>
 <body>
   <main class="auth-screen netflix-auth">
-    <header class="auth-top"><div class="wordmark">WATCH</div></header>
+    <header class="auth-top"><div class="wordmark"><span class="w-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg></span><span>WATCH</span></div></header>
     <section class="auth-card download-card">
-      <img class="download-icon" src="/icon.png" alt="" width="72" height="72" />
+      <img class="download-icon" src="/icon.png?v=2.4" alt="" width="72" height="72" />
       <h1>Watch for Android</h1>
-      <p class="lead">The Android app uses the same screens as the site. Sign in with the same account.</p>
-      <a class="download-btn" href="/Watch.apk" download="Watch.apk">Download Watch.apk</a>
+      <p class="lead">Install this version once. After that, Watch downloads and installs later updates inside the app.</p>
+      <p class="download-meta" id="download-meta">Version 2.7 · Android 7.0 or later</p>
+      <a class="download-btn" id="download-apk" href="/Watch.apk" download="Watch.apk">Download Watch.apk</a>
+      <p class="switch-line" style="overflow-wrap:anywhere;font-size:11px">SHA-256: <code id="download-sha">5f68b7a890b49a49a2e7a3eaebcd43c1a25f6de66ea924f11dd76f98dabeca65</code></p>
       <ol class="download-steps">
         <li>Open the downloaded file.</li>
         <li>If Android asks, allow installs from this browser.</li>
