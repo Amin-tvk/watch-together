@@ -145,8 +145,13 @@ class UploadTests(unittest.TestCase):
         async def stop():
             cls.server.close()
             await cls.server.wait_closed()
+            # Disconnects may schedule a delayed room leave after the last test.
+            pending = list(cls.social.pending_leaves.values())
             if cls.social.uploads.task:
-                cls.social.uploads.task.cancel()
+                pending.append(cls.social.uploads.task)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
         cls.call(stop())
         cls.loop.call_soon_threadsafe(cls.loop.stop)

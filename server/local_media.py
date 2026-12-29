@@ -351,6 +351,8 @@ class LocalMedia:
             elif cancel and method == "POST":
                 user, _ = await self.authenticate(headers)
                 room = self.member_room(cancel.group(1), user)
+                if not self.s.room_allows(room, user["id"], "media"):
+                    raise MediaError(403, "The host has restricted media changes.")
                 item = self.items.get(self.room_uploads.get(room["id"]))
                 if not item or item.get("retired"):
                     raise MediaError(404, "There is no upload to cancel")
@@ -472,6 +474,8 @@ class LocalMedia:
     async def upload(self, reader, writer, room_id, headers, query, raw_headers):
         user, _ = await self.authenticate(headers)
         room = self.member_room(room_id, user)
+        if not self.s.room_allows(room, user["id"], "media"):
+            raise MediaError(403, "The host has restricted media changes.")
         filename = self.s.query_value(query, "filename")
         if not filename or len(filename) > 255 or "\x00" in filename:
             raise MediaError(400, "Choose a video file to upload.")
@@ -511,6 +515,7 @@ class LocalMedia:
             "id": upload_id,
             "room": room_id,
             "owner": user["id"],
+            "membership": room.get("_membershipVersions", {}).get(user["id"], 0),
             "title": title,
             "ext": ext,
             "state": "uploading",
@@ -602,18 +607,29 @@ class LocalMedia:
                     pass
                 self.items.pop(upload_id, None)
 
+    def can_publish(self, room, item):
+        return (self.s.room_allows(room, item["owner"], "media")
+                and room.get("_membershipVersions", {}).get(item["owner"], 0) == item.get("membership", 0))
+
+    def revoke_pending(self, room_id, user_ids):
+        for item in list(self.items.values()):
+            if (item["room"] == room_id and item["owner"] in user_ids
+                    and not item.get("published") and not item.get("retired")
+                    and item["state"] in ("uploading", "queued", "processing")):
+                self.retire(item, cancel=True)
+
     def ensure_upload_active(self, item):
         room = self.s.rooms.get(item["room"])
         if item.get("retired") or not room:
             raise MediaError(409, "The upload was cancelled.")
-        if item["owner"] not in room["members"]:
-            raise MediaError(403, "You are no longer in this room.")
+        if not self.can_publish(room, item):
+            raise MediaError(403, "You can no longer upload to this room.")
 
     def references(self, item):
         for room in self.s.rooms.values():
             source = room.get("source") or {}
             if source.get("kind") == "upload" and source.get("uploadId") == item["id"]:
-                if room.get("members"):
+                if room.get("members") or room.get("schedule"):
                     return True
         return False
 
@@ -713,7 +729,7 @@ class LocalMedia:
             if not room:
                 self.retire(item)
             elif item["state"] == "uploading":
-                if item["owner"] not in room["members"]:
+                if not self.can_publish(room, item):
                     self.retire(item, cancel=True)
                 elif now - item["updated"] > self.upload_timeout + 30:
                     self.retire(item, cancel=True)
@@ -820,7 +836,7 @@ class LocalMedia:
                         })
                 item["subtitles"] = subtitles
                 if not item.get("published"):
-                    if self.s.rooms.get(item["room"]) is not room or item["owner"] not in room["members"]:
+                    if self.s.rooms.get(item["room"]) is not room or not self.can_publish(room, item):
                         self.retire(item, cancel=True)
                         continue
                     item["published"] = True
