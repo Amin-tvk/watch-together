@@ -9,7 +9,7 @@
   <link rel="apple-touch-icon" href="icon.png?v=2.4" />
   <link rel="stylesheet" href="styles.css?v=app-20261228" />
   <link rel="stylesheet" href="design-system.css?v=app-20261228" />
-  <link rel="stylesheet" href="watch-room.css?v=telegram-20261229" />
+  <link rel="stylesheet" href="watch-room.css?v=guest-20261229" />
   <link rel="stylesheet" href="mini-player.css?v=ux-20261228" />
   <link rel="stylesheet" href="library.css?v=ux-20261228" />
 </head>
@@ -36,8 +36,9 @@
       <form id="guest-form" hidden>
         <label>Your name<input id="guest-name" maxlength="24" autocomplete="nickname" placeholder="Name" required /></label>
         <p id="guest-error" class="error" hidden></p>
-        <button type="submit">Watch as guest</button>
+        <button type="submit">Ask to join</button>
       </form>
+      <p id="guest-wait" class="lead" hidden>Waiting for the host to accept you.</p>
       <p class="switch-line">
         <button id="tab-login" class="linkish active" type="button">Sign In</button>
         <span>·</span>
@@ -445,6 +446,8 @@
         <progress id="upload-progress" max="100" value="0" aria-label="Video upload progress" hidden></progress>
         <button id="upload-cancel" class="tool" type="button" hidden>Cancel</button>
       </div>
+
+            <div id="wr-guest-banner" class="wr-guest-banner" hidden></div>
 
             <div id="wr-schedule" class="wr-schedule" hidden>
               <svg class="wr-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
@@ -860,10 +863,10 @@
 
   <script src="hls.min.js"></script>
   <script src="browse.js?v=sync-20261229h"></script>
-  <script src="app.js?v=telegram-20261229"></script>
+  <script src="app.js?v=guest-20261229"></script>
   <script src="link-subtitles.js?v=sync-20261229k"></script>
-  <script src="watch-room.js?v=sync-20261229h"></script>
+  <script src="watch-room.js?v=guest-20261229"></script>
   <script src="mini-player.js?v=mini-preview-20261227"></script>
-  <script src="library.js?v=permissions-20261227"></script>
+  <script src="library.js?v=guest-20261229"></script>
 </body>
 </html>

@@ -271,7 +271,7 @@
   }
 
   async function load(silent = false) {
-    if (!session) return;
+    if (!session || session.guest) return;
     const requestSession = session;
     if (owner !== session.userId) {
       clearState();
@@ -317,7 +317,7 @@
   function scheduleRefresh(delay = 250) {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
-      if (!session) return;
+      if (!session || session.guest) return;
       load(true);
     }, delay);
   }
@@ -1916,7 +1916,7 @@
   }
 
   function saveProgress(force = false, completed = false) {
-    if (!session || !room || !room.source || !loadedPlayback || playerDismissed) return;
+    if (!session || session.guest || !room || !room.source || !loadedPlayback || playerDismissed) return;
     if (loadedPlayback.roomId !== room.id || loadedPlayback.sourceVersion !== room.sourceVersion
         || loadedPlayback.userId !== session.userId || !loadedPlayback.ready) return;
     if (!video.currentSrc || video.readyState < 2) return;
@@ -2056,6 +2056,7 @@
     },
     roomChanged() {
       renderQueue();
+      if (session && session.guest) return;
       if (room && room.source && session && (!data || !currentMedia())) {
         // Load metadata once for episode suggestions and room media.
         if (!data && !loading) load(true);

@@ -7,6 +7,7 @@
   let activeTab = "chat";
   let currentRoom = "";
   let peopleSignature = "";
+  let knownGuestRequests = new Set();
   let mediaSignature = "";
   let librarySignature = "";
   let artSignature = "";
@@ -21,6 +22,7 @@
     if (!room || !dialog.open) return;
     const roomId = room.id;
     const request = ++downloadedRequest;
+    if (session && session.guest) return;
     try {
       const data = await social(`/rooms/${encodeURIComponent(roomId)}/downloaded`);
       if (request !== downloadedRequest || !room || room.id !== roomId) return;
@@ -218,7 +220,55 @@
     return li;
   }
 
+  async function decideGuest(userId, accept) {
+    if (!room) return;
+    try {
+      await social(`/rooms/${encodeURIComponent(room.id)}/guest`, {
+        method: "POST",
+        body: JSON.stringify({ userId, accept }),
+      });
+    } catch (error) {
+      if (typeof showToast === "function") showToast(error.message || "Could not update that request.", false);
+    }
+  }
+
+  function guestRequestRow(person) {
+    const row = document.createElement("div");
+    row.className = "wr-guest-request";
+    const name = document.createElement("strong");
+    name.dir = "auto";
+    name.textContent = person.name || "Guest";
+    const accept = document.createElement("button");
+    accept.type = "button";
+    accept.className = "wr-btn wr-primary";
+    accept.textContent = "Accept";
+    accept.addEventListener("click", () => decideGuest(person.userId, true));
+    const decline = document.createElement("button");
+    decline.type = "button";
+    decline.className = "wr-btn wr-secondary";
+    decline.textContent = "Decline";
+    decline.addEventListener("click", () => decideGuest(person.userId, false));
+    row.append(name, accept, decline);
+    return row;
+  }
+
+  function renderGuestRequests() {
+    const banner = el("wr-guest-banner");
+    const host = Boolean(room && session && room.hostId === session.userId);
+    const pending = host ? (room.pendingGuests || []) : [];
+    banner.hidden = pending.length === 0;
+    banner.replaceChildren();
+    for (const person of pending) {
+      if (!knownGuestRequests.has(person.userId) && typeof showToast === "function") {
+        showToast(`${person.name} wants to join`, true);
+      }
+      banner.appendChild(guestRequestRow(person));
+    }
+    knownGuestRequests = new Set(pending.map((person) => person.userId));
+  }
+
   function renderPeopleList() {
+    renderGuestRequests();
     const members = room ? room.members || [] : [];
     const presence = new Map((browsePeople || []).map((person) => [person.userId, person]));
     const rows = members.map((person) => {
@@ -592,6 +642,7 @@
     if (id !== currentRoom) {
       currentRoom = id;
       peopleSignature = "";
+      knownGuestRequests = new Set();
       mediaSignature = "";
       librarySignature = "";
       artSignature = "";

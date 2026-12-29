@@ -451,14 +451,52 @@ function showGuestGate(roomId) {
   document.getElementById("login-form").hidden = true;
   document.querySelector("#login .switch-line").hidden = true;
   document.getElementById("guest-form").hidden = false;
+  document.getElementById("guest-wait").hidden = true;
   document.querySelector("#login h1").textContent = "Watch as guest";
-  document.getElementById("auth-lead").textContent = "Enter a name to watch. Guests cannot chat or use voice.";
+  document.getElementById("auth-lead").textContent = "Enter a name and ask to join. The host has to accept you before you can watch.";
   document.getElementById("guest-form").dataset.roomId = roomId;
+}
+
+function showGuestWait() {
+  show("login");
+  document.getElementById("login-form").hidden = true;
+  document.querySelector("#login .switch-line").hidden = true;
+  document.getElementById("guest-form").hidden = true;
+  document.getElementById("guest-wait").hidden = false;
+  document.querySelector("#login h1").textContent = "Waiting for the host";
+  document.getElementById("auth-lead").textContent = "Your request was sent. You can watch after the host accepts you.";
+}
+
+async function waitForGuestAccept() {
+  showGuestWait();
+  while (session && session.guest) {
+    try {
+      const me = await social("/me");
+      if (me.guestStatus === "accepted") {
+        profile = me;
+        return;
+      }
+      if (me.guestStatus === "denied") throw new Error("The host declined this request.");
+      if (me.guestStatus === "gone") throw new Error("That room is gone.");
+    } catch (error) {
+      if (error.message === "The host declined this request." || error.message === "That room is gone."
+          || error.message === "Sign in first") throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 async function enterApp() {
   if (session.guest) {
-    profile = await social("/me");
+    try {
+      profile = await social("/me");
+      if (profile.guestStatus !== "accepted") await waitForGuestAccept();
+    } catch (error) {
+      const guestRoom = session.roomId || sharedRoomId();
+      saveSession(null);
+      showGuestGate(guestRoom);
+      throw error;
+    }
     connectSocket();
     await joinRoom(session.roomId);
     return;
@@ -3875,6 +3913,7 @@ document.getElementById("guest-form").addEventListener("submit", async (event) =
     saveSession({ token: data.token, userId: data.userId, name: data.name, guest: true, roomId: data.roomId });
     await enterApp();
   } catch (error) {
+    showGuestGate(roomId);
     errorBox.textContent = error.message;
     errorBox.hidden = false;
   }
@@ -3883,10 +3922,14 @@ document.getElementById("guest-form").addEventListener("submit", async (event) =
 const bootRoom = sharedRoomId();
 if (session && session.guest && bootRoom && session.roomId !== bootRoom) saveSession(null);
 if (session) {
-  enterApp().catch(() => {
+  enterApp().catch((error) => {
     if (session && session.guest) {
+      const guestRoom = session.roomId || bootRoom;
       saveSession(null);
-      showGuestGate(session.roomId || bootRoom);
+      showGuestGate(guestRoom);
+      const errorBox = document.getElementById("guest-error");
+      errorBox.textContent = (error && error.message) || "Could not join as a guest.";
+      errorBox.hidden = false;
     } else logout(true);
   });
 } else if (bootRoom) {

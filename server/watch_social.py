@@ -155,7 +155,13 @@ def user_from_token(token):
         return None
     guest = GUESTS.get(token)
     if guest:
-        return {"id": guest["id"], "username": guest["name"], "guest": True, "roomId": guest["roomId"]}
+        return {
+            "id": guest["id"],
+            "username": guest["name"],
+            "guest": True,
+            "roomId": guest["roomId"],
+            "status": guest.get("status") or "accepted",
+        }
     now = time.monotonic()
     cached = TOKEN_CACHE.get(token)
     if cached and cached[0] > now:
@@ -177,6 +183,21 @@ def guest_name(user_id):
         if guest["id"] == user_id:
             return guest["name"]
     return "Guest"
+
+
+def guest_record(user_id):
+    for guest in GUESTS.values():
+        if guest["id"] == user_id:
+            return guest
+    return None
+
+
+def pending_guests(room_id):
+    return [
+        {"userId": guest["id"], "name": guest["name"]}
+        for guest in GUESTS.values()
+        if guest.get("roomId") == room_id and guest.get("status") == "pending"
+    ]
 
 
 def profiles():
@@ -732,6 +753,7 @@ def room_state(room):
         **room_summary(room),
         "members": members,
         "allowed": [public_profile(user_id) for user_id in room.get("allowed") or []],
+        "pendingGuests": pending_guests(room["id"]),
         "defaultPermissions": room_grants(room, ""),
         "permissionsVersion": room.get("permissionsVersion", 0),
         "source": room.get("source"),
@@ -915,10 +937,16 @@ async def handle_api(method, path, headers, body):
             return json_response(404, {"error": "That room is gone"})
         if not 2 <= len(name) <= 24 or any(ord(char) < 32 for char in name):
             return json_response(400, {"error": "Choose a name between 2 and 24 characters."})
+        if len(pending_guests(room_id)) >= 20:
+            return json_response(429, {"error": "Too many people are waiting for this room."})
         token = secrets.token_urlsafe(24)
         guest_id = "guest-" + secrets.token_hex(8)
-        GUESTS[token] = {"id": guest_id, "name": name, "roomId": room_id}
-        return json_response(201, {"token": token, "userId": guest_id, "name": name, "roomId": room_id})
+        GUESTS[token] = {"id": guest_id, "name": name, "roomId": room_id, "status": "pending"}
+        room = rooms[room_id]
+        await broadcast_room(room, {"type": "room", "room": room_state(room)})
+        return json_response(201, {
+            "token": token, "userId": guest_id, "name": name, "roomId": room_id, "status": "pending",
+        })
 
     if path == "/register" and method == "POST":
         try:
@@ -980,7 +1008,11 @@ async def handle_api(method, path, headers, body):
         return await get_library().api(method, path, headers, body, user)
 
     if path == "/me" and method == "GET":
-        return json_response(200, public_profile(user["id"], user["username"]))
+        profile = public_profile(user["id"], user["username"])
+        if user.get("guest"):
+            profile["guestStatus"] = "gone" if user.get("roomId") not in rooms else (user.get("status") or "accepted")
+            profile["roomId"] = user.get("roomId") or ""
+        return json_response(200, profile)
 
     if path == "/me" and method == "PUT":
         try:
@@ -1222,16 +1254,35 @@ async def handle_api(method, path, headers, body):
         await publish_rooms()
         return json_response(201, {"room": room_state(room)})
 
-    room_match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/(join|leave|source|close|permissions|schedule|access)", path)
+    room_match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/(join|leave|source|close|permissions|schedule|access|guest)", path)
     if room_match and method == "POST":
         room = rooms.get(room_match.group(1))
         action = room_match.group(2)
         if not room:
             return json_response(404, {"error": "That room is gone"})
+        if action == "guest":
+            if user["id"] != room["hostId"]:
+                return json_response(403, {"error": "Only the host can accept a guest."})
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return json_response(400, {"error": "Invalid request"})
+            if not isinstance(data, dict) or not isinstance(data.get("accept"), bool):
+                return json_response(400, {"error": "Accept or decline this request."})
+            record = guest_record(str(data.get("userId") or ""))
+            if not record or record.get("roomId") != room["id"] or record.get("status") != "pending":
+                return json_response(404, {"error": "That request is gone."})
+            record["status"] = "accepted" if data["accept"] else "denied"
+            await broadcast_room(room, {"type": "room", "room": room_state(room)})
+            return json_response(200, {"room": room_state(room)})
         if action == "join":
             if user.get("guest"):
                 if user.get("roomId") != room["id"]:
                     return json_response(403, {"error": "This guest link is for another room."})
+                if user.get("status") == "denied":
+                    return json_response(403, {"error": "The host declined this request."})
+                if user.get("status") != "accepted":
+                    return json_response(403, {"error": "Waiting for the host to accept you."})
             elif not can_see_room(room, user["id"]):
                 return json_response(403, {"error": "This room is private"})
             cancel_leave(user["id"])
