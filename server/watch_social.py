@@ -45,10 +45,10 @@ MEDIA_TYPES = (
 )
 URI_ATTR = re.compile(r'URI="([^"]+)"')
 LINK_QUALITIES = {
-    "1080": (1080, "8000k"),
-    "720": (720, "4000k"),
-    "480": (480, "1500k"),
-    "360": (360, "800k"),
+    "1080": (1080, "4000k"),
+    "720": (720, "2500k"),
+    "480": (480, "1200k"),
+    "360": (360, "700k"),
 }
 
 DATA.mkdir(parents=True, exist_ok=True)
@@ -1703,49 +1703,85 @@ def stop_upstream_proxy(server):
     server.server_close()
 
 
-async def stream_transcode(writer, url, quality, start_text):
-    command = ffmpeg_command()
-    if not command:
-        writer.write(json_response(503, {"error": "Quality switching is not available on this server."}))
-        await writer.drain()
-        return
-    height, bitrate = LINK_QUALITIES[quality]
+class LocalFileProxy(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        pass
+
+    def do_HEAD(self):
+        self.serve_file(False)
+
+    def do_GET(self):
+        self.serve_file(True)
+
+    def serve_file(self, send_body):
+        if self.path != self.server.watch_path:
+            self.send_error(404)
+            return
+        path = self.server.watch_file
+        try:
+            info = path.stat()
+            if path.is_symlink() or not path.is_file():
+                raise OSError("missing")
+            selected = local_media.parse_range(self.headers.get("Range"), info.st_size)
+        except local_media.MediaError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{info.st_size}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        except OSError:
+            self.send_error(404)
+            return
+        start, end = selected if selected else (0, info.st_size - 1)
+        self.send_response(206 if selected else 200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if selected:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{info.st_size}")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not send_body:
+            return
+        try:
+            with path.open("rb") as source:
+                source.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    chunk = source.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+
+
+def start_local_file_proxy(path, listen_host):
+    server = ThreadingHTTPServer((listen_host, 0), LocalFileProxy)
+    server.daemon_threads = True
+    server.watch_file = Path(path)
+    server.watch_path = "/" + secrets.token_hex(16)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    return server, f"http://{host}:{port}{server.watch_path}"
+
+
+def parse_start(start_text):
     try:
-        start = max(0.0, float(start_text or 0))
+        return max(0.0, float(start_text or 0))
     except ValueError:
-        start = 0.0
-    try:
-        upstream = await asyncio.to_thread(open_upstream, url, "bytes=0-0")
-        final = upstream.geturl()
-        upstream.close()
-        await asyncio.to_thread(parse_public_url, final)
-    except Exception:
-        writer.write(json_response(502, {"error": "Could not open that video link."}))
-        await writer.drain()
-        return
+        return 0.0
+
+
+async def emit_transcode(writer, command, input_url, input_args, quality, start, proxy=None):
+    height, bitrate = LINK_QUALITIES[quality]
     marker = "watchtx" + secrets.token_hex(8)
-    input_args = []
-    input_url = final
-    proxy = None
     proc = None
-    if final.startswith("http://") or final.startswith("https://"):
-        # The converter runs beside Jellyfin and has to fetch the file itself.
-        # Serve that file from this host, which already reads the link with ranges.
-        listen = await ffmpeg_listen_host(command)
-        if listen:
-            try:
-                proxy, input_url = await asyncio.to_thread(start_upstream_proxy, final, listen)
-            except OSError:
-                proxy = None
-                input_url = final
-        # A remote seek can stall before the first frame. Reconnect instead of
-        # sitting silent until the player gives up.
-        input_args = [
-            "-reconnect", "1",
-            "-reconnect_on_network_error", "1",
-            "-reconnect_delay_max", "2",
-            "-rw_timeout", "15000000",
-        ]
     args = command + [
         "-nostdin",
         "-hide_banner",
@@ -1772,6 +1808,8 @@ async def stream_transcode(writer, url, quality, start_text):
         "zerolatency",
         "-pix_fmt",
         "yuv420p",
+        "-crf",
+        "23",
         "-maxrate",
         bitrate,
         "-bufsize",
@@ -1831,6 +1869,128 @@ async def stream_transcode(writer, url, quality, start_text):
             await asyncio.to_thread(stop_upstream_proxy, proxy)
 
 
+async def stream_file_transcode(writer, path, quality, start_text):
+    command = ffmpeg_command()
+    if not command:
+        writer.write(json_response(503, {"error": "Quality switching is not available on this server."}))
+        await writer.drain()
+        return
+    source = Path(path)
+    if source.is_symlink() or not source.is_file():
+        writer.write(json_response(404, {"error": "Media not found"}))
+        await writer.drain()
+        return
+    start = parse_start(start_text)
+    proxy = None
+    input_args = []
+    input_url = str(source)
+    # Jellyfin's converter cannot see upload files on this host, so hand it a local URL.
+    if command[0] == "docker":
+        listen = await ffmpeg_listen_host(command)
+        if not listen:
+            writer.write(json_response(503, {"error": "Quality switching is not available on this server."}))
+            await writer.drain()
+            return
+        try:
+            proxy, input_url = await asyncio.to_thread(start_local_file_proxy, source, listen)
+        except OSError:
+            writer.write(json_response(503, {"error": "Quality switching is not available on this server."}))
+            await writer.drain()
+            return
+        input_args = [
+            "-reconnect", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "2",
+            "-rw_timeout", "15000000",
+        ]
+    await emit_transcode(writer, command, input_url, input_args, quality, start, proxy)
+
+
+async def handle_room_quality(writer, method, path, headers, query):
+    match = re.fullmatch(r"/rooms/([A-Za-z0-9]+)/quality", path)
+    if not match or method not in ("GET", "HEAD"):
+        writer.write(json_response(404, {"error": "Not found"}))
+        await writer.drain()
+        return
+    token = bearer(headers) or query_value(query, "token")
+    user = await asyncio.to_thread(user_from_token, token)
+    room = rooms.get(match.group(1))
+    if not user or not room or user["id"] not in room["members"]:
+        writer.write(json_response(401, {"error": "Join the room first"}))
+        await writer.drain()
+        return
+    source = room.get("source") or {}
+    if source.get("kind") not in ("upload", "downloaded"):
+        writer.write(json_response(404, {"error": "This room is not playing a local video."}))
+        await writer.drain()
+        return
+    if source.get("kind") == "downloaded":
+        getter = globals().get("get_downloaded_media")
+        media = getter() if getter else None
+        if not media or not (media.can_view(user) or user.get("guest")):
+            writer.write(json_response(403, {"error": "You do not have permission to access downloaded media."}))
+            await writer.drain()
+            return
+    quality = query_value(query, "quality")
+    if quality not in LINK_QUALITIES:
+        writer.write(json_response(400, {"error": "Unknown quality"}))
+        await writer.drain()
+        return
+    source_path = poster_source_path(room)
+    if source_path is None:
+        writer.write(json_response(404, {"error": "Media not found"}))
+        await writer.drain()
+        return
+    if method == "HEAD":
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-cache\r\n"
+            b"Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        return
+    await stream_file_transcode(writer, source_path, quality, query_value(query, "start"))
+
+
+async def stream_transcode(writer, url, quality, start_text):
+    command = ffmpeg_command()
+    if not command:
+        writer.write(json_response(503, {"error": "Quality switching is not available on this server."}))
+        await writer.drain()
+        return
+    start = parse_start(start_text)
+    try:
+        upstream = await asyncio.to_thread(open_upstream, url, "bytes=0-0")
+        final = upstream.geturl()
+        upstream.close()
+        await asyncio.to_thread(parse_public_url, final)
+    except Exception:
+        writer.write(json_response(502, {"error": "Could not open that video link."}))
+        await writer.drain()
+        return
+    input_args = []
+    input_url = final
+    proxy = None
+    if final.startswith("http://") or final.startswith("https://"):
+        # The converter runs beside Jellyfin and has to fetch the file itself.
+        # Serve that file from this host, which already reads the link with ranges.
+        listen = await ffmpeg_listen_host(command)
+        if listen:
+            try:
+                proxy, input_url = await asyncio.to_thread(start_upstream_proxy, final, listen)
+            except OSError:
+                proxy = None
+                input_url = final
+        # A remote seek can stall before the first frame. Reconnect instead of
+        # sitting silent until the player gives up.
+        input_args = [
+            "-reconnect", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "2",
+            "-rw_timeout", "15000000",
+        ]
+    await emit_transcode(writer, command, input_url, input_args, quality, start, proxy)
+
+
 def stream_path(room_id, token, target=None):
     path = f"/social/rooms/{room_id}/stream?token={urllib.parse.quote(token)}"
     if target:
@@ -1882,7 +2042,7 @@ async def handle_library_media(writer, method, match, headers, query):
         if quality == "original":
             upstream_path = f"/Videos/{item_id}/stream.mp4?Static=true"
         elif quality in ("1080", "720", "480", "360"):
-            bitrate = {"1080": 8000000, "720": 4000000, "480": 1500000, "360": 800000}[quality]
+            bitrate = {"1080": 4000000, "720": 2500000, "480": 1200000, "360": 700000}[quality]
             height = int(quality)
             width = {1080: 1920, 720: 1280, 480: 854, 360: 640}[height]
             start = int(float(query_value(query, "start") or 0) * 10_000_000)
@@ -2456,6 +2616,14 @@ async def handle(reader, writer):
     if path.endswith("/stream"):
         try:
             await handle_stream(writer, method, path, headers, query)
+        except (ConnectionError, ConnectionResetError, asyncio.CancelledError, TimeoutError, OSError):
+            pass
+        writer.close()
+        return
+
+    if path.endswith("/quality"):
+        try:
+            await handle_room_quality(writer, method, path, headers, query)
         except (ConnectionError, ConnectionResetError, asyncio.CancelledError, TimeoutError, OSError):
             pass
         writer.close()

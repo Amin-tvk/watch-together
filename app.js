@@ -9,10 +9,10 @@ const SOCIAL = "/social";
 const TICKS = 10000000;
 const QUALITY = {
   original: null,
-  "1080": 8000000,
-  "720": 4000000,
-  "480": 1500000,
-  "360": 800000,
+  "1080": 4000000,
+  "720": 2500000,
+  "480": 1200000,
+  "360": 700000,
 };
 
 const screens = {
@@ -860,7 +860,7 @@ function renderQualityChoices() {
   select.value = qualityMode === "auto" ? "auto" : activeQuality;
   const qualityTag = document.getElementById("fs-quality");
   if (qualityTag) qualityTag.textContent = qualityLabel();
-  document.getElementById("quality-wrap").hidden = isUploadedSource() || !(currentItem || linkPlayback);
+  document.getElementById("quality-wrap").hidden = !(currentItem || linkPlayback || isUploadedSource());
 }
 
 function lowerQuality(from) {
@@ -1131,6 +1131,10 @@ function uploadMediaUrl(file, targetRoom = room) {
   return `${SOCIAL}/rooms/${encodeURIComponent(targetRoom.id)}/uploads/${encodeURIComponent(source.uploadId)}/${encodeURIComponent(file)}?token=${encodeURIComponent(session.token)}`;
 }
 
+function uploadQualityUrl(quality, startSeconds, targetRoom = room) {
+  return `${SOCIAL}/rooms/${encodeURIComponent(targetRoom.id)}/quality?token=${encodeURIComponent(session.token)}&quality=${encodeURIComponent(quality)}&start=${encodeURIComponent(String(startSeconds || 0))}`;
+}
+
 let uploadRecoveryTimer = null;
 let uploadRecoveryAttempts = 0;
 let uploadGeneration = 0;
@@ -1142,15 +1146,21 @@ function resetUploadRecovery() {
   uploadGeneration += 1;
 }
 
-function loadUploadedSource(next, startSeconds = 0, paused = true) {
+function loadUploadedSource(next, startSeconds = 0, paused = true, quality = "original") {
   const source = next.source;
+  uploadGeneration += 1;
   const generation = uploadGeneration;
   beginMediaLoad();
   destroyHls();
-  streamOffset = 0;
-  activeQuality = "original";
+  const wanted = quality && quality !== "auto" ? quality : "original";
+  const useHls = wanted === "original" && source.playback === "hls" && window.Hls && Hls.isSupported();
+  activeQuality = wanted === "original" ? "original" : wanted;
   linkPlayback = "";
-  const stream = uploadMediaUrl(source.file, next);
+  const start = Math.max(0, startSeconds || 0);
+  streamOffset = activeQuality === "original" ? 0 : start;
+  const stream = activeQuality === "original"
+    ? uploadMediaUrl(source.file, next)
+    : uploadQualityUrl(activeQuality, start, next);
   const restore = () => {
     if (generation !== uploadGeneration || !room || room.id !== next.id || !room.source || room.source.uploadId !== source.uploadId || room.source.mediaId !== source.mediaId) return;
     const playback = remotePlayback || next.playback;
@@ -1164,7 +1174,7 @@ function loadUploadedSource(next, startSeconds = 0, paused = true) {
   };
   switchingQuality = true;
   onPlayerMetadata(restore);
-  if (source.playback === "hls" && window.Hls && Hls.isSupported()) {
+  if (useHls) {
     const instance = new Hls({
       startPosition: Math.max(0, startSeconds || expectedPosition() || 0),
       liveDurationInfinity: false,
@@ -1184,6 +1194,10 @@ function loadUploadedSource(next, startSeconds = 0, paused = true) {
 function recoverUploadedPlayback(type) {
   if (playerDismissed || !isUploadedSource() || uploadRecoveryTimer) return;
   if (room.source.kind === "downloaded") {
+    if (activeQuality === "original" && !originalBroken && room.source.available !== false) {
+      fallbackFromOriginal();
+      return;
+    }
     switchingQuality = false;
     pendingSeek = null;
     document.getElementById("player-status").textContent = room.source.available === false
@@ -1216,7 +1230,7 @@ function restorePlayerState(target, paused) {
   const duration = playbackDuration();
   const position = Math.max(0, Number(target) || 0);
   const bounded = duration ? Math.min(position, duration) : position;
-  const transcoded = !isUploadedSource() && activeQuality !== "original" && linkPlayback !== "hls";
+  const transcoded = activeQuality !== "original" && linkPlayback !== "hls";
   pendingSeek = null;
   if (transcoded) {
     const local = Math.max(0, bounded - streamOffset);
@@ -1268,7 +1282,8 @@ function syncResumePrompt() {
 function playCurrent(quality, startSeconds, paused) {
   if (!room || !room.source || playerDismissed) return;
   if (isUploadedSource()) {
-    loadUploadedSource(room, startSeconds, paused);
+    loadUploadedSource(room, startSeconds, paused, quality);
+    renderQualityChoices();
     return;
   }
   const start = Math.max(0, startSeconds || 0);
@@ -1357,7 +1372,8 @@ function holdIfBehind() {
 }
 
 function fallbackFromOriginal() {
-  if (!room || !room.source || originalBroken || isUploadedSource() || linkPlayback === "hls") return;
+  if (!room || !room.source || originalBroken || linkPlayback === "hls") return;
+  if (isUploadedSource() && room.source.playback === "hls") return;
   originalBroken = true;
   const paused = remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
   const next = fallbackQuality();
@@ -1368,8 +1384,7 @@ function fallbackFromOriginal() {
 }
 
 async function applyQuality(choice, keepTime) {
-  if (isUploadedSource()) return;
-  if (!currentItem && !linkPlayback) return;
+  if (!currentItem && !linkPlayback && !isUploadedSource()) return;
   const time = keepTime ? playbackTime() : 0;
   const paused = video.paused;
   qualityMode = choice === "auto" ? "auto" : "manual";
@@ -1400,12 +1415,15 @@ async function applyQuality(choice, keepTime) {
 }
 
 function transcodedLink() {
-  return !isUploadedSource() && Boolean(linkPlayback) && linkPlayback !== "hls" && activeQuality !== "original";
+  if (activeQuality === "original" || linkPlayback === "hls") return false;
+  if (isUploadedSource()) return true;
+  return Boolean(linkPlayback);
 }
 
 // A stream that stops early looks exactly like the movie ending.
 function earlyTranscodeEnd() {
-  if (isUploadedSource() || !video.ended) return false;
+  if (!video.ended) return false;
+  if (isUploadedSource() && activeQuality === "original") return false;
   const duration = knownDuration || libraryDuration || playbackDuration();
   if (duration > 0) return playbackTime() < duration - 2.5;
   return Boolean(remotePlayback && !remotePlayback.paused);
@@ -1414,7 +1432,7 @@ function earlyTranscodeEnd() {
 function seekTo(seconds, holdStream = false) {
   const duration = playbackDuration();
   const target = Math.max(0, duration ? Math.min(duration, seconds) : seconds);
-  if (isUploadedSource()) {
+  if (isUploadedSource() && !transcodedLink()) {
     video.currentTime = target;
     return;
   }
@@ -1439,7 +1457,6 @@ function seekTo(seconds, holdStream = false) {
 
 function noteStall() {
   holdIfBehind();
-  if (isUploadedSource()) return;
   if (qualityMode !== "auto" || switchingQuality || video.paused || linkPlayback === "hls") return;
   // Right after a quality change the new stream is still filling its buffer.
   if (performance.now() - qualityLoadedAt < 8000) return;
@@ -1456,7 +1473,6 @@ function noteStall() {
 
 function scheduleAutoRaise() {
   clearTimeout(autoUpTimer);
-  if (isUploadedSource()) return;
   if (qualityMode !== "auto") return;
   autoUpTimer = setTimeout(() => {
     if (qualityMode !== "auto" || video.paused || switchingQuality) return;
@@ -1524,7 +1540,8 @@ function loadRoomSource(next) {
     renderSubtitleMenu();
     const preferred = subtitleTracks.findIndex((track) => track.preferred);
     if (subtitleTracks.length) selectSubtitle(preferred >= 0 ? preferred : 0);
-    loadUploadedSource(next, expectedPosition(), !next.playback || next.playback.paused);
+    renderQualityChoices();
+    loadUploadedSource(next, expectedPosition(), !next.playback || next.playback.paused, "original");
     if (source.kind === "downloaded" && window.WatchLinkSubtitles) WatchLinkSubtitles.start(next);
     return;
   }
@@ -1755,7 +1772,7 @@ function userSeek(seconds) {
   const duration = playbackDuration();
   let target = Math.max(0, duration ? Math.min(duration, Number(seconds) || 0) : Math.max(0, Number(seconds) || 0));
   const paused = switchingQuality && remotePlayback ? Boolean(remotePlayback.paused) : video.paused;
-  const transcoded = !isUploadedSource() && activeQuality !== "original" && linkPlayback !== "hls";
+  const transcoded = activeQuality !== "original" && linkPlayback !== "hls";
 
   // Publish the requested position before reloading a transcoded stream.
   holdLocal = false;
@@ -3372,13 +3389,13 @@ document.getElementById("upload-cancel").addEventListener("click", async () => {
 
 video.addEventListener("error", () => {
   if (!room || !room.source) return;
-  if (isUploadedSource() && video.getAttribute("src")) recoverUploadedPlayback("media");
-  else if (!isUploadedSource() && video.error) {
+  if (isUploadedSource() && video.getAttribute("src") && activeQuality === "original") recoverUploadedPlayback("media");
+  else if (video.error) {
     rememberLocalPlace();
     holdIfBehind();
     switchingQuality = false;
     pendingSeek = null;
-    if (activeQuality === "original" && !originalBroken && linkPlayback !== "hls" && (room.source.kind === "link")) {
+    if (activeQuality === "original" && !originalBroken && linkPlayback !== "hls" && (room.source.kind === "link" || (isUploadedSource() && room.source.playback !== "hls"))) {
       fallbackFromOriginal();
     } else {
       scheduleStreamRetry();
@@ -3415,7 +3432,8 @@ let stuckTime = -1;
 let stuckBuffer = -1;
 let stuckSince = 0;
 function recoverStuckPicture() {
-  if (!linkPlayback || linkPlayback === "hls" || isUploadedSource() || seeking || video.ended) return false;
+  if (seeking || video.ended || linkPlayback === "hls") return false;
+  if (!linkPlayback && !(isUploadedSource() && activeQuality !== "original")) return false;
   const wantsPlay = remotePlayback ? !remotePlayback.paused : !video.paused;
   const now = performance.now();
   const time = playbackTime();
@@ -3440,7 +3458,7 @@ setInterval(() => {
   if (!room || !room.source || !remotePlayback || playerDismissed || document.hidden) return;
   if (recoverStuckPicture()) return;
   if (switchingQuality || seeking || applyingRemote) return;
-  if (!isUploadedSource() && (video.error || (video.ended && earlyTranscodeEnd()))) {
+  if (!(isUploadedSource() && activeQuality === "original") && (video.error || (video.ended && earlyTranscodeEnd()))) {
     if (!remotePlayback.paused) scheduleStreamRetry();
     return;
   }
@@ -3597,7 +3615,7 @@ document.getElementById("leave-room").addEventListener("click", async () => {
 });
 
 document.getElementById("quality").addEventListener("change", async (event) => {
-  if (!currentItem && !linkPlayback) return;
+  if (!currentItem && !linkPlayback && !isUploadedSource()) return;
   document.getElementById("player-status").textContent = "Changing quality";
   await applyQuality(event.target.value, true);
 });
