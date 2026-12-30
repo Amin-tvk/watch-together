@@ -1624,13 +1624,13 @@ function olderPlayback(playback) {
 function canInRoom(action, state = room) {
   if (!state || !state.defaultPermissions) return true;
   if (!session) return false;
-  if (state.hostId === session.userId) return true;
+  if (state.hostId === session.userId || (profile && profile.admin)) return true;
   const me = state.members.find((person) => person.userId === session.userId);
   return Boolean(me && me.permissions && me.permissions[action]);
 }
 
 function isRoomHost() {
-  return Boolean(room && session && room.hostId === session.userId);
+  return Boolean(room && session && (room.hostId === session.userId || (profile && profile.admin)));
 }
 
 function canControlPlayback() {
@@ -3272,7 +3272,7 @@ function renderUploadStatus(upload) {
   } else {
     status.textContent = "";
   }
-  const canCancel = session && canInRoom("media") && (upload.uploadedBy === session.userId || room.hostId === session.userId);
+  const canCancel = session && canInRoom("media") && (upload.uploadedBy === session.userId || isRoomHost());
   cancel.hidden = !(uploadBusy(upload) && canCancel);
   if (window.WatchRoomUI) WatchRoomUI.renderPlayback();
 }

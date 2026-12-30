@@ -119,6 +119,63 @@ class PlaybackSyncTests(UploadTests):
     def select(self, item="library-test", token="token-a"):
         return self.api("source", {"itemId": item, "title": item}, token=token)
 
+    def test_pin_room_stays_on_the_profile(self):
+        status, _, body = self.request("POST", "/rooms", token="token-b", json_body={"name": "Pinned night"})
+        self.assertEqual(status, 201, body)
+        room_id = json.loads(body)["room"]["id"]
+        status, _, body = self.request(
+            "POST", "/me/pins", token="token-a", json_body={"roomId": room_id, "pinned": True},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["pins"], [room_id])
+        status, _, body = self.request("GET", "/me", token="token-a")
+        self.assertEqual(json.loads(body)["pins"], [room_id])
+        status, _, body = self.request(
+            "POST", "/me/pins", token="token-a", json_body={"roomId": room_id, "pinned": False},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["pins"], [])
+        self.assertEqual(self.api("close", token="token-b", room=room_id)[0], 200)
+
+    def test_admin_can_control_any_room(self):
+        previous_user = os.environ.get("WATCH_ADMIN_USER")
+        previous_password = os.environ.get("WATCH_ADMIN_PASSWORD")
+        os.environ["WATCH_ADMIN_USER"] = "alice"
+        os.environ["WATCH_ADMIN_PASSWORD"] = "test-admin"
+        try:
+            status, _, body = self.request(
+                "POST", "/rooms", token="token-b",
+                json_body={"name": "Admin night", "private": True, "allowed": []},
+            )
+            self.assertEqual(status, 201, body)
+            room_id = json.loads(body)["room"]["id"]
+            status, _, body = self.request("GET", "/me", token="token-a")
+            self.assertTrue(json.loads(body)["admin"])
+            status, _, body = self.request("GET", "/rooms", token="token-c")
+            self.assertFalse(any(item["id"] == room_id for item in json.loads(body)["rooms"]))
+            status, _, body = self.request("GET", "/rooms", token="token-a")
+            self.assertTrue(any(item["id"] == room_id for item in json.loads(body)["rooms"]))
+            self.assertEqual(self.api("join", token="token-a", room=room_id)[0], 200)
+            grants = dict.fromkeys(self.social.ROOM_GRANTS, False)
+            self.assertEqual(self.api("permissions", {"userId": "b", "permissions": grants}, room=room_id)[0], 200)
+            status, _, body = self.request(
+                "POST", f"/rooms/{room_id}/access", token="token-a",
+                json_body={"private": True, "allowed": ["b"]},
+            )
+            self.assertEqual(status, 200, body)
+            self.assertIn("b", self.social.rooms[room_id]["allowed"])
+            self.assertEqual(self.api("close", token="token-c", room=room_id)[0], 403)
+            self.assertEqual(self.api("close", token="token-a", room=room_id)[0], 200)
+        finally:
+            if previous_user is None:
+                os.environ.pop("WATCH_ADMIN_USER", None)
+            else:
+                os.environ["WATCH_ADMIN_USER"] = previous_user
+            if previous_password is None:
+                os.environ.pop("WATCH_ADMIN_PASSWORD", None)
+            else:
+                os.environ["WATCH_ADMIN_PASSWORD"] = previous_password
+
     def test_private_room_access(self):
         status, _, body = self.request(
             "POST", "/rooms", token="token-a",

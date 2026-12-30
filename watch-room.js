@@ -94,7 +94,7 @@
   const permissionsDialog = el("wr-permissions");
   const permissionsForm = el("wr-permissions-form");
   const switches = [...permissionsForm.querySelectorAll("input")];
-  const isHost = () => Boolean(room && session && room.hostId === session.userId && room.defaultPermissions);
+  const isHost = () => Boolean(room && session && room.defaultPermissions && (room.hostId === session.userId || (profile && profile.admin)));
   let editing = null;
 
   function openPermissions(person = null) {
@@ -254,7 +254,7 @@
 
   function renderGuestRequests() {
     const banner = el("wr-guest-banner");
-    const host = Boolean(room && session && room.hostId === session.userId);
+    const host = Boolean(room && session && (room.hostId === session.userId || (profile && profile.admin)));
     const pending = host ? (room.pendingGuests || []) : [];
     banner.hidden = pending.length === 0;
     banner.replaceChildren();

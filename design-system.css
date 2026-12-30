@@ -952,6 +952,8 @@ body.watching-now #app .w-tabbar {
 #app #w-room-filters .w-chip:hover:not([aria-pressed="true"]) { background: var(--color-surface-hover); }
 #app .w-room-delete { flex: none; color: var(--color-text-secondary); }
 #app .w-room-delete:hover { color: #ff828c; background: rgba(230,57,70,.14); }
+#app .w-room-pin { flex: none; color: var(--color-text-secondary); }
+#app .w-room-pin.is-pinned { color: #f0c14b; }
 #w-delete-room { max-width: min(420px, calc(100% - 24px)); overflow-wrap: anywhere; }
 #w-delete-description { color: var(--color-text-secondary); line-height: 1.5; }
 

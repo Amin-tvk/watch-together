@@ -614,8 +614,33 @@ async def handle_poster(writer, method, path, headers, query):
     await writer.drain()
 
 
+def admin_username():
+    try:
+        return credentials()["admin_user"].strip().lower()
+    except Exception:
+        return ""
+
+
+def id_is_admin(user_id):
+    admin = admin_username()
+    if not admin or not user_id or str(user_id).startswith("guest-"):
+        return False
+    names = [(profiles().get(user_id) or {}).get("username")]
+    for _expires, cached in TOKEN_CACHE.values():
+        if cached and cached.get("id") == user_id:
+            names.append(cached.get("username"))
+    for client in clients.values():
+        if client["user"]["id"] == user_id:
+            names.append(client["user"].get("username"))
+    return any(str(name or "").strip().lower() == admin for name in names)
+
+
+def room_controls(room, user_id):
+    return bool(room and (user_id == room["hostId"] or id_is_admin(user_id)))
+
+
 def can_see_room(room, user_id):
-    if not room.get("private"):
+    if id_is_admin(user_id) or not room.get("private"):
         return True
     if user_id == room["hostId"] or user_id in room["members"]:
         return True
@@ -712,7 +737,7 @@ TOKEN_CACHE = {}
 def room_grants(room, user_id):
     if str(user_id).startswith("guest-"):
         return GUEST_GRANTS
-    if user_id == room["hostId"]:
+    if user_id == room["hostId"] or id_is_admin(user_id):
         return HOST_GRANTS
     rules = room.get("_permissions", {})
     return rules.get(user_id, rules.get("", ROOM_GRANTS))
@@ -723,7 +748,7 @@ def room_allows(room, user_id, action):
 
 
 async def update_permissions(room, actor, data):
-    if actor != room["hostId"]:
+    if not room_controls(room, actor):
         return json_response(403, {"error": "Only the room creator can change permissions."})
     if "userId" not in data or "permissions" not in data:
         return json_response(400, {"error": "Choose a participant or room defaults."})
@@ -813,7 +838,7 @@ def apply_schedule(room, schedule, from_start):
 
 
 async def update_schedule(room, actor, data):
-    if actor != room["hostId"]:
+    if not room_controls(room, actor):
         return json_response(403, {"error": "Only the room creator can schedule playback."})
     if not isinstance(data, dict) or "startAt" not in data:
         return json_response(400, {"error": "Choose a start time."})
@@ -1096,6 +1121,8 @@ async def handle_api(method, path, headers, body):
 
     if path == "/me" and method == "GET":
         profile = public_profile(user["id"], user["username"])
+        profile["admin"] = id_is_admin(user["id"]) or str(user.get("username") or "").strip().lower() == admin_username()
+        profile["pins"] = [room_id for room_id in (profiles().get(user["id"], {}).get("pins") or []) if room_id in rooms]
         if user.get("guest"):
             profile["guestStatus"] = "gone" if user.get("roomId") not in rooms else (user.get("status") or "accepted")
             profile["roomId"] = user.get("roomId") or ""
@@ -1121,7 +1148,33 @@ async def handle_api(method, path, headers, body):
         stored[user["id"]] = current
         save_json(PROFILES_PATH, stored)
         profile = public_profile(user["id"], user["username"])
+        profile["admin"] = id_is_admin(user["id"])
+        profile["pins"] = list(current.get("pins") or [])
         await broadcast({"type": "presence", "people": presence_list()})
+        return json_response(200, profile)
+
+    if path == "/me/pins" and method == "POST":
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            return json_response(400, {"error": "Invalid request"})
+        room_id = str(data.get("roomId") or "")
+        pinned = data.get("pinned")
+        room = rooms.get(room_id)
+        if not room or not isinstance(pinned, bool) or not can_see_room(room, user["id"]):
+            return json_response(400, {"error": "Choose a room to pin."})
+        stored = profiles()
+        current = stored.get(user["id"], {})
+        pins = [item for item in current.get("pins") or [] if isinstance(item, str) and item != room_id]
+        if pinned:
+            pins.insert(0, room_id)
+        current["username"] = user["username"]
+        current["pins"] = pins[:40]
+        stored[user["id"]] = current
+        save_json(PROFILES_PATH, stored)
+        profile = public_profile(user["id"], user["username"])
+        profile["admin"] = id_is_admin(user["id"])
+        profile["pins"] = pins[:40]
         return json_response(200, profile)
 
     if path == "/me/avatar" and method == "POST":
@@ -1348,7 +1401,7 @@ async def handle_api(method, path, headers, body):
         if not room:
             return json_response(404, {"error": "That room is gone"})
         if action == "guest":
-            if user["id"] != room["hostId"]:
+            if not room_controls(room, user["id"]):
                 return json_response(403, {"error": "Only the host can accept a guest."})
             try:
                 data = json.loads(body.decode("utf-8") or "{}")
@@ -1402,12 +1455,12 @@ async def handle_api(method, path, headers, body):
                 return json_response(400, {"error": "Invalid request"})
             return await update_schedule(room, user["id"], data)
         if action == "access":
-            if room["hostId"] != user["id"]:
+            if not room_controls(room, user["id"]):
                 return json_response(403, {"error": "Only the creator can change who can join"})
             try:
                 data = json.loads(body.decode("utf-8") or "{}")
                 private = bool(data.get("private"))
-                allowed = parse_allowed(data, user["id"]) if private else []
+                allowed = parse_allowed(data, room["hostId"]) if private else []
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return json_response(400, {"error": "Invalid request"})
             except ValueError as error:
@@ -1426,7 +1479,7 @@ async def handle_api(method, path, headers, body):
             await publish_rooms()
             return json_response(200, {"room": room_state(room)})
         if action == "close":
-            if room["hostId"] != user["id"]:
+            if not room_controls(room, user["id"]):
                 return json_response(403, {"error": "Only the creator can delete this room"})
             members = list(room["members"])
             if library is not None:

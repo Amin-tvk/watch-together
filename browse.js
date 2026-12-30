@@ -44,6 +44,7 @@ function wIcon(name) {
     film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
     users: '<circle cx="9" cy="8" r="3"/><path d="M3 20v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1M16 5a3 3 0 0 1 0 6M18 14a4 4 0 0 1 3 4v2"/>',
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    pin: '<path d="M12 17v5M8 3h8l-1 7 3 3H6l3-3z"/>',
     trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',
   };
   const span = document.createElement("span");
@@ -441,7 +442,14 @@ function wRoomCard(entry, manage) {
   hostCopy.appendChild(wText("span", "", owner ? "You" : entry.hostName || "Host"));
   hostCopy.appendChild(wEl("small", hostPresent ? "is-present" : "", hostPresent ? "Host in room" : "Room owner"));
   host.appendChild(hostCopy);
-  if (manage && owner) {
+  const pinned = Boolean(profile && (profile.pins || []).includes(entry.id));
+  const pin = wButton("", "w-icon-btn w-room-pin" + (pinned ? " is-pinned" : ""), () => wRun(() => toggleRoomPin(entry.id, !pinned), pin));
+  pin.setAttribute("aria-label", `${pinned ? "Unpin" : "Pin"} ${entry.name}`);
+  pin.setAttribute("aria-pressed", String(pinned));
+  pin.title = pinned ? "Unpin room" : "Pin room";
+  pin.appendChild(wIcon("pin"));
+  host.appendChild(pin);
+  if (manage && (owner || (profile && profile.admin))) {
     if (entry.title || entry.schedule) {
       const schedule = wButton("", "w-icon-btn w-room-schedule-btn", () => openScheduleDialog(entry.id));
       const action = entry.schedule ? "Edit schedule" : "Schedule playback";
@@ -507,7 +515,17 @@ function wPaintRoomClock(card, entry) {
   }
 }
 
+function roomPinned(entry) {
+  return Boolean(profile && (profile.pins || []).includes(entry.id));
+}
+
+async function toggleRoomPin(roomId, pinned) {
+  profile = await social("/me/pins", { method: "POST", body: JSON.stringify({ roomId, pinned }) });
+  renderRooms(rooms);
+}
+
 function wRoomFilterMatch(entry, filter) {
+  if (filter === "pinned") return roomPinned(entry);
   if (filter === "mine") return Boolean(session && entry.hostId === session.userId);
   if (filter === "active") return wRoomActive(entry);
   if (filter === "scheduled") return wRoomScheduled(entry);
@@ -515,6 +533,7 @@ function wRoomFilterMatch(entry, filter) {
 }
 
 function wRoomRank(entry) {
+  if (roomPinned(entry)) return -1;
   if (room && room.id === entry.id) return 0;
   if (wRoomActive(entry)) return entry.paused || !entry.title ? 2 : 1;
   if (wRoomScheduled(entry)) return 3;
@@ -546,7 +565,7 @@ function renderRooms(list) {
     const host = wHost(entry);
     const { serverTime, ...stable } = entry;
     return [
-      stable, Boolean(room && room.id === entry.id), session && session.userId,
+      stable, Boolean(room && room.id === entry.id), session && session.userId, roomPinned(entry),
       item && [item.Id, item.ImageTags, item.BackdropImageTags, item.RunTimeTicks],
       [host.userId, host.displayName, host.avatar],
       wRoomParticipants(entry).map((person) => [person.userId, person.displayName, person.username, person.avatar]),
@@ -578,6 +597,7 @@ function renderRooms(list) {
     : roomFilter === "mine" ? "You haven’t created any rooms yet."
     : roomFilter === "active" ? "No rooms are active right now. Open one to get things started."
     : roomFilter === "scheduled" ? "Nothing is scheduled. Use the clock on one of your rooms to set a start time."
+    : roomFilter === "pinned" ? "Pin a room to keep it here."
     : "No rooms yet. Create one so others can join.";
   w("w-room-count").textContent = `${visible.length} ${visible.length === 1 ? "room" : "rooms"}`;
   w("w-room-count").hidden = !query;
