@@ -295,7 +295,7 @@ def decorate_person(user_id, viewer_id, online=None):
     online = online if online is not None else online_map()
     profile = public_profile(user_id)
     live = online.get(user_id) or {}
-    return {
+    person = {
         **profile,
         "online": user_id in online,
         "watching": live.get("watching") or "",
@@ -304,6 +304,7 @@ def decorate_person(user_id, viewer_id, online=None):
         "voice": bool(live.get("voice")),
         "relation": relation(viewer_id, user_id),
     }
+    return person
 
 
 def friends_payload(user_id):
@@ -518,6 +519,9 @@ def room_poster_key(room):
         return str(source["uploadId"])
     if source.get("kind") == "downloaded" and source.get("mediaId"):
         return str(source["mediaId"])
+    # shortcut: HLS playlists can name local files, so link posters stay on direct video files.
+    if source.get("kind") == "link" and source.get("url") and source.get("playback") != "hls":
+        return hashlib.sha256(str(source["url"]).encode()).hexdigest()[:16]
     return ""
 
 
@@ -543,25 +547,97 @@ def poster_source_path(room, media_id=""):
         return get_uploads().poster_path(room, source["uploadId"])
     if source.get("kind") == "downloaded" and source.get("mediaId"):
         return downloaded_media_path(source["mediaId"])
+    if source.get("kind") == "link" and source.get("url") and source.get("playback") != "hls":
+        try:
+            parse_public_url(source["url"])
+        except ValueError:
+            return None
+        return source["url"]
     return None
 
 
+def poster_container_path(path):
+    resolved = Path(path).resolve()
+    mounts = (
+        (Path("/opt/watch/media"), Path("/media")),
+        (Path("/opt/watch/cache"), Path("/cache")),
+        (Path("/opt/watch/config"), Path("/config")),
+    )
+    for host, guest in mounts:
+        try:
+            return str(guest / resolved.relative_to(host.resolve()))
+        except (ValueError, OSError):
+            continue
+    return ""
+
+
 def write_poster(source_path, dest):
+    command = ffmpeg_command()
+    if not command:
+        raise OSError("ffmpeg missing")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".tmp.jpg")
-    command = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-ss", "1", "-i", str(source_path), "-frames:v", "1",
-        "-vf", "scale=640:-2", str(tmp),
-    ]
-    try:
-        subprocess.run(command, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (subprocess.SubprocessError, OSError):
-        command[command.index("-ss") + 1] = "0"
-        subprocess.run(command, check=True, timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if not tmp.is_file() or tmp.stat().st_size < 32:
-        raise OSError("poster missing")
-    tmp.replace(dest)
+    source = str(source_path)
+    remote = source.startswith(("http://", "https://"))
+    if remote:
+        try:
+            parse_public_url(source)
+        except ValueError as error:
+            raise OSError("poster source rejected") from error
+    last_error = None
+    best = b""
+    # Start past studio logos and black openings. A tiny JPEG is usually a blank frame.
+    for seek in ("90", "150", "45", "20", "8", "1", "0"):
+        args = list(command)
+        input_arg = source
+        if command[0] == "docker" and not remote:
+            mapped = poster_container_path(source)
+            if mapped:
+                input_arg = mapped
+            else:
+                host_file = str(Path(source).resolve())
+                image = subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{.Config.Image}}", "watch-jellyfin"],
+                    text=True, timeout=10,
+                ).strip()
+                if not image:
+                    raise OSError("ffmpeg missing")
+                args = [
+                    "docker", "run", "--rm", "--network", "none", "--user", "0",
+                    "-v", f"{host_file}:{host_file}:ro",
+                    image, "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+                ]
+                input_arg = host_file
+        args += ["-hide_banner", "-loglevel", "error"]
+        if remote:
+            args += [
+                "-user_agent", "WatchRoom/1.0",
+                "-protocol_whitelist", "http,https,tcp,tls,crypto",
+            ]
+        args += [
+            "-ss", seek, "-i", input_arg, "-frames:v", "1",
+            "-vf", "scale=640:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ]
+        try:
+            result = subprocess.run(
+                args, check=True, timeout=25,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            last_error = error
+            continue
+        if result.stdout.startswith(b"\xff\xd8") and len(result.stdout) >= 32:
+            if len(result.stdout) > len(best):
+                best = result.stdout
+            if len(result.stdout) >= 3000:
+                tmp.write_bytes(result.stdout)
+                tmp.replace(dest)
+                return
+    if best:
+        tmp.write_bytes(best)
+        tmp.replace(dest)
+        return
+    raise OSError("poster missing") from last_error
 
 
 async def handle_poster(writer, method, path, headers, query):
@@ -593,7 +669,10 @@ async def handle_poster(writer, method, path, headers, query):
         await writer.drain()
         return
     key = media_id or room_poster_key(room) or "poster"
-    stamp = int(source_path.stat().st_mtime)
+    if isinstance(source_path, Path):
+        stamp = str(int(source_path.stat().st_mtime))
+    else:
+        stamp = key
     dest = DATA / "posters" / f"{key}-{stamp}.jpg"
     try:
         if not dest.is_file():
@@ -2587,7 +2666,7 @@ async def handle_ws(reader, writer, headers, query):
             if saved["connectionId"] not in clients and now - saved["updated"] > 300:
                 playback_sessions.pop(saved_id, None)
         if not any(client["user"]["id"] == user["id"] for client in clients.values()):
-            pending_leaves[user["id"]] = asyncio.create_task(delayed_leave(user["id"]))
+                    pending_leaves[user["id"]] = asyncio.create_task(delayed_leave(user["id"]))
         await broadcast({"type": "presence", "people": presence_list()})
         try:
             writer.close()
