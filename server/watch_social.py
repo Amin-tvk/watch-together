@@ -291,6 +291,18 @@ def online_map():
     return {person["userId"]: person for person in presence_list()}
 
 
+def touch_last_seen(user_id):
+    if not user_id or str(user_id).startswith("guest-"):
+        return
+    stored = profiles()
+    current = stored.get(user_id)
+    if not current:
+        return
+    current["lastSeen"] = time.time()
+    stored[user_id] = current
+    save_json(PROFILES_PATH, stored)
+
+
 def decorate_person(user_id, viewer_id, online=None):
     online = online if online is not None else online_map()
     profile = public_profile(user_id)
@@ -304,6 +316,10 @@ def decorate_person(user_id, viewer_id, online=None):
         "voice": bool(live.get("voice")),
         "relation": relation(viewer_id, user_id),
     }
+    if id_is_admin(viewer_id):
+        seen = (profiles().get(user_id) or {}).get("lastSeen")
+        if isinstance(seen, (int, float)) and not isinstance(seen, bool):
+            person["lastSeen"] = float(seen)
     return person
 
 
@@ -2474,6 +2490,7 @@ async def handle_ws(reader, writer, headers, query):
         "connectionId": client_id,
         "updated": time.monotonic(),
     }
+    touch_last_seen(user["id"])
     await ws_send(writer, json.dumps({
         "type": "hello",
         "sessionId": session_id,
@@ -2666,7 +2683,8 @@ async def handle_ws(reader, writer, headers, query):
             if saved["connectionId"] not in clients and now - saved["updated"] > 300:
                 playback_sessions.pop(saved_id, None)
         if not any(client["user"]["id"] == user["id"] for client in clients.values()):
-                    pending_leaves[user["id"]] = asyncio.create_task(delayed_leave(user["id"]))
+            touch_last_seen(user["id"])
+            pending_leaves[user["id"]] = asyncio.create_task(delayed_leave(user["id"]))
         await broadcast({"type": "presence", "people": presence_list()})
         try:
             writer.close()

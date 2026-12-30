@@ -198,7 +198,8 @@
       line.appendChild(host);
     }
     const status = document.createElement("small");
-    status.textContent = online ? "Online" : "Offline";
+    const seen = !online && typeof adminLastSeenText === "function" ? adminLastSeenText(person.userId) : "";
+    status.textContent = online ? "Online" : (seen || "Offline");
     if (manage && person.customPermissions) status.textContent += " · Custom";
     copy.append(line, status);
     li.append(av, copy);
@@ -291,6 +292,7 @@
       rows.map(({ person, live }) => [
         person.userId, person.displayName, person.username, person.avatar,
         Boolean(live), Boolean(live && live.voice),
+        typeof adminLastSeenText === "function" ? adminLastSeenText(person.userId) : "",
       ]),
     ]);
     if (signature === peopleSignature) return;

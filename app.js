@@ -564,10 +564,43 @@ function paintContinue() {
   document.getElementById("continue-title").textContent = (room.source && room.source.title) || room.name;
 }
 
+let adminSeen = new Map();
+
+function formatLastSeen(stamp) {
+  const at = Number(stamp) * 1000;
+  if (!Number.isFinite(at) || at <= 0) return "";
+  const delta = Date.now() - at;
+  if (delta < 60_000) return "Last seen just now";
+  if (delta < 3_600_000) return `Last seen ${Math.max(1, Math.round(delta / 60_000))} min ago`;
+  const date = new Date(at);
+  const now = new Date();
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (date.toDateString() === now.toDateString()) return `Last seen today at ${time}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return `Last seen yesterday at ${time}`;
+  return `Last seen ${date.toLocaleDateString()} at ${time}`;
+}
+
+function adminLastSeenText(userId, stamp) {
+  if (!profile || !profile.admin) return "";
+  return formatLastSeen(stamp || adminSeen.get(userId));
+}
+
+async function loadAdminSeen() {
+  if (!profile || !profile.admin) {
+    adminSeen = new Map();
+    return;
+  }
+  const data = await social("/directory");
+  adminSeen = new Map((data.people || []).filter((person) => person.lastSeen).map((person) => [person.userId, person.lastSeen]));
+  if (window.WatchRoomUI) WatchRoomUI.renderVoice();
+}
+
 function personStatus(person) {
   if (person.roomName) return `Watching ${person.roomName}`;
   if (person.voice) return "In voice";
-  if (person.online === false) return "Offline";
+  if (person.online === false) return adminLastSeenText(person.userId, person.lastSeen) || "Offline";
   return "Online";
 }
 
@@ -2748,6 +2781,7 @@ function connectSocket() {
       renderPeople(data.people || []);
       renderRooms(data.rooms || []);
       if (data.friends) renderFriends(data.friends);
+      loadAdminSeen().catch(() => {});
       if (data.room) {
         if (room && room.id === data.room.id && playbackTime() > 1) {
           rememberLocalPlace();
@@ -2762,6 +2796,7 @@ function connectSocket() {
     if (data.type === "presence" || data.type === "voice") {
       renderPeople(data.people || []);
       loadFriends().catch(() => {});
+      loadAdminSeen().catch(() => {});
       reconcileAccountRoom(data.people || []);
     }
     if (data.type === "friends") {

@@ -176,6 +176,40 @@ class PlaybackSyncTests(UploadTests):
             else:
                 os.environ["WATCH_ADMIN_PASSWORD"] = previous_password
 
+    def test_admin_sees_last_seen_after_disconnect(self):
+        previous_user = os.environ.get("WATCH_ADMIN_USER")
+        previous_password = os.environ.get("WATCH_ADMIN_PASSWORD")
+        os.environ["WATCH_ADMIN_USER"] = "alice"
+        os.environ["WATCH_ADMIN_PASSWORD"] = "test-admin"
+        bob = None
+        try:
+            bob = self.connect("token-b")
+            bob.close()
+            bob = None
+            wait_for(lambda: (self.social.profiles().get("b") or {}).get("lastSeen"), 5)
+            status, _, body = self.request("GET", "/profile/b", token="token-a")
+            self.assertEqual(status, 200, body)
+            admin_view = json.loads(body)
+            self.assertFalse(admin_view["online"])
+            self.assertGreater(admin_view["lastSeen"], 0)
+            status, _, body = self.request("GET", "/profile/b", token="token-c")
+            self.assertEqual(status, 200, body)
+            self.assertNotIn("lastSeen", json.loads(body))
+            status, _, body = self.request("GET", "/people", token="token-c")
+            self.assertEqual(status, 200, body)
+            self.assertTrue(all("lastSeen" not in person for person in json.loads(body)["people"]))
+        finally:
+            if bob:
+                bob.close()
+            if previous_user is None:
+                os.environ.pop("WATCH_ADMIN_USER", None)
+            else:
+                os.environ["WATCH_ADMIN_USER"] = previous_user
+            if previous_password is None:
+                os.environ.pop("WATCH_ADMIN_PASSWORD", None)
+            else:
+                os.environ["WATCH_ADMIN_PASSWORD"] = previous_password
+
     def test_private_room_access(self):
         status, _, body = self.request(
             "POST", "/rooms", token="token-a",
