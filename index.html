@@ -2,14 +2,14 @@
 <html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#09090B" />
   <title>Watch</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="apple-touch-icon" href="icon.png?v=2.4" />
-  <link rel="stylesheet" href="styles.css?v=app-20261228" />
+  <link rel="stylesheet" href="styles.css?v=chat-20261230" />
   <link rel="stylesheet" href="design-system.css?v=pin-20261230" />
-  <link rel="stylesheet" href="watch-room.css?v=react-smooth-20261229" />
+  <link rel="stylesheet" href="watch-room.css?v=react-corner-20261230" />
   <link rel="stylesheet" href="mini-player.css?v=ux-20261228" />
   <link rel="stylesheet" href="library.css?v=ux-20261228" />
 </head>
@@ -505,11 +505,11 @@
           <p id="chat-empty" class="chat-empty">No messages yet. React while you watch.</p>
         </div>
         <div id="chat-reply" class="chat-reply" hidden>
-          <span id="chat-reply-text" dir="auto"></span>
+          <span><small>Reply</small><span id="chat-reply-text" dir="auto"></span></span>
           <button id="chat-reply-cancel" type="button" aria-label="Cancel reply">Cancel</button>
         </div>
         <form id="chat-form" class="chat-form">
-          <input id="chat-text" maxlength="400" placeholder="Write a message" dir="auto" aria-label="Chat message" />
+          <input id="chat-text" maxlength="400" placeholder="Write a message" dir="auto" aria-label="Chat message" enterkeyhint="send" autocomplete="off" />
           <button type="submit">Send</button>
         </form>
       </section>
@@ -877,9 +877,9 @@
 
   <script src="hls.min.js"></script>
   <script src="browse.js?v=pin-20261230b"></script>
-  <script src="app.js?v=bitrate-20261230"></script>
+  <script src="app.js?v=react-corner-20261230"></script>
   <script src="link-subtitles.js?v=sync-20261229k"></script>
-  <script src="watch-room.js?v=poster-20261229"></script>
+  <script src="watch-room.js?v=admin-20261230"></script>
   <script src="mini-player.js?v=mini-preview-20261227"></script>
   <script src="library.js?v=guest-20261229"></script>
 </body>

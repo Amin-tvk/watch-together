@@ -2252,11 +2252,29 @@ function openChatMenu(message, x, y) {
     closeChatMenu();
   });
   menu.appendChild(reply);
-  document.body.appendChild(menu);
-  const box = menu.getBoundingClientRect();
-  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - box.width - 8))}px`;
-  menu.style.top = `${Math.max(8, Math.min(y - box.height - 8, window.innerHeight - box.height - 8))}px`;
+  const host = screens.player && !screens.player.hidden ? screens.player : document.body;
+  menu.style.position = host === document.body ? "fixed" : "absolute";
+  host.appendChild(menu);
+  const point = chatMenuPoint(host, x, y);
+  const left = Math.max(8, Math.min(point.x, point.width - menu.offsetWidth - 8));
+  const top = Math.max(8, Math.min(point.y - menu.offsetHeight - 8, point.height - menu.offsetHeight - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
   chatMenu = menu;
+}
+
+function chatMenuPoint(host, x, y) {
+  if (host === document.body) return { x, y, width: window.innerWidth, height: window.innerHeight };
+  const box = host.getBoundingClientRect();
+  if (host.classList.contains("force-landscape")) {
+    return {
+      x: y - box.top,
+      y: box.left + box.width - x,
+      width: host.offsetWidth,
+      height: host.offsetHeight,
+    };
+  }
+  return { x: x - box.left, y: y - box.top, width: box.width, height: box.height };
 }
 
 function bindChatActions(row, message) {
@@ -2287,10 +2305,15 @@ function bindChatActions(row, message) {
   const finish = (event) => {
     clearTimeout(timer);
     timer = null;
-    if (event.pointerType === "touch" && event.clientX - startX > 56 && Math.abs(event.clientY - startY) < 36) {
+    if (event.pointerType === "touch" && Math.abs(event.clientX - startX) > 56 && Math.abs(event.clientY - startY) < 36) {
       startReply(message);
     }
   };
+  row.addEventListener("dblclick", (event) => {
+    if (!canInRoom("chat")) return;
+    event.preventDefault();
+    startReply(message);
+  });
   row.addEventListener("pointerup", finish);
   row.addEventListener("pointercancel", () => {
     clearTimeout(timer);
@@ -2347,17 +2370,17 @@ function placeFilmReacts() {
   const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight);
   const shownW = video.videoWidth * scale;
   const shownH = video.videoHeight * scale;
-  const side = Math.max(3, (box.width - shownW) / 2 + 4);
-  const mid = (box.height - shownH) / 2 + shownH / 2;
-  const chatOpen = document.getElementById("player").classList.contains("chat-open");
+  const midY = (box.height - shownH) / 2 + shownH / 2;
+  const side = Math.max(10, (box.width - shownW) / 2 + 10);
+  const chatOpen = screens.player.classList.contains("chat-open");
   bar.style.bottom = "auto";
-  layer.style.bottom = "auto";
-  bar.style.top = `${mid}px`;
-  layer.style.top = `${mid}px`;
+  layer.style.top = "auto";
+  layer.style.bottom = `${Math.max(64, (box.height - shownH) / 2 + 72)}px`;
+  layer.style.left = chatOpen ? `${side}px` : "auto";
+  layer.style.right = chatOpen ? "auto" : `${side}px`;
+  bar.style.top = `${Math.max(36, midY - shownH / 2 + 28)}px`;
   bar.style.left = chatOpen ? `${side}px` : "auto";
-  bar.style.right = chatOpen ? "auto" : `${side}px`;
-  layer.style.left = chatOpen ? `${side + 28}px` : "auto";
-  layer.style.right = chatOpen ? "auto" : `${side + 28}px`;
+  bar.style.right = chatOpen ? "auto" : `${Math.max(8, (box.width - shownW) / 2 + 8)}px`;
 }
 
 function syncFilmReactBar() {
@@ -2385,8 +2408,8 @@ function showFilmReact(emoji) {
   item.className = "film-react";
   item.textContent = emoji;
   layer.appendChild(item);
-  while (layer.children.length > 3) layer.firstElementChild.remove();
-  setTimeout(() => item.remove(), 1600);
+  while (layer.children.length > 4) layer.firstElementChild.remove();
+  setTimeout(() => item.remove(), 1350);
 }
 
 function applyReaction(messageId, reactions) {
@@ -3733,11 +3756,14 @@ let replyTarget = null;
 
 function startReply(message) {
   if (!canInRoom("chat") || !message) return;
+  if (document.getElementById("chat").hidden) setChatOpen(true);
   replyTarget = message;
   const bar = document.getElementById("chat-reply");
-  document.getElementById("chat-reply-text").textContent = `Replying to ${message.name}: ${message.text}`;
+  document.getElementById("chat-reply-text").textContent = `${message.name}: ${message.text}`;
   bar.hidden = false;
-  document.getElementById("chat-text").focus();
+  const input = document.getElementById("chat-text");
+  input.focus();
+  syncChatKeyboard();
 }
 
 function clearReply() {
@@ -4008,12 +4034,37 @@ window.addEventListener("resize", () => {
   if (!screens.player.classList.contains("watching") && !screens.home.hidden) show("home");
 });
 
+function syncChatKeyboard() {
+  const view = window.visualViewport;
+  const root = document.documentElement;
+  if (!view) return;
+  root.style.setProperty("--vv-top", `${Math.round(view.offsetTop)}px`);
+  root.style.setProperty("--vv-left", `${Math.round(view.offsetLeft)}px`);
+  root.style.setProperty("--vv-width", `${Math.round(view.width)}px`);
+  root.style.setProperty("--vv-height", `${Math.round(view.height)}px`);
+  const typing = document.activeElement && document.activeElement.id === "chat-text" && isPhone();
+  screens.player.classList.toggle("chat-typing", Boolean(typing && !screens.player.hidden));
+  if (typing) {
+    window.scrollTo(0, 0);
+    pinChat();
+  }
+}
+
+document.getElementById("chat-text").addEventListener("focus", syncChatKeyboard);
+document.getElementById("chat-text").addEventListener("blur", () => {
+  setTimeout(syncChatKeyboard, 80);
+});
+
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", () => {
     syncLandscapeFallback();
     placeFilmReacts();
+    syncChatKeyboard();
   });
-  window.visualViewport.addEventListener("scroll", syncLandscapeFallback);
+  window.visualViewport.addEventListener("scroll", () => {
+    syncLandscapeFallback();
+    syncChatKeyboard();
+  });
 }
 
 window.addEventListener("orientationchange", () => {

@@ -749,11 +749,18 @@ body.pip-mode #player video { object-fit: contain; }
 #player .chat-item:hover .chat-more,
 #player .chat-more:focus-visible { opacity: 1; }
 @media (hover: none) {
-  #player .chat-more { display: none; }
+  #player .chat-more {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    opacity: 0.8;
+  }
 }
 .chat-menu {
   position: fixed;
-  z-index: 80;
+  z-index: 90;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -766,8 +773,10 @@ body.pip-mode #player video { object-fit: contain; }
   border: 0;
   background: transparent;
   color: #fff;
-  font-size: 20px;
+  font-size: 22px;
   line-height: 1;
+  min-width: 40px;
+  min-height: 40px;
   padding: 4px 6px;
   cursor: pointer;
 }
@@ -811,7 +820,8 @@ body.pip-mode #player video { object-fit: contain; }
   font-size: 13px;
   line-height: 1.6;
 }
-#player .chat-item { max-width: 94%; gap: 9px; align-items: flex-start; }
+#player .chat-item { max-width: 86%; gap: 8px; align-items: flex-end; }
+#player .chat-item.mine { align-self: flex-end; }
 #player .chat-item > img,
 #player .chat-item > .avatar-fallback {
   flex: none;
@@ -836,7 +846,7 @@ body.pip-mode #player video { object-fit: contain; }
 #player .chat-item .meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; }
 #player .chat-item strong { color: var(--color-text-primary); font-size: 12px; font-weight: 600; }
 #player .chat-item time { color: var(--color-text-secondary); font-size: 10px; }
-#player .chat-item p { margin: 4px 0 0; color: #e5e2e4; font-size: 13px; line-height: 1.5; }
+#player .chat-item p { margin: 4px 0 0; color: #e5e2e4; font-size: 15px; line-height: 1.45; }
 #player .chat-item .name-emojis img { width: 18px; height: 18px; }
 #player .chat-reply {
   display: flex;
@@ -851,7 +861,9 @@ body.pip-mode #player video { object-fit: contain; }
   font-size: 12px;
 }
 #player .chat-reply[hidden] { display: none; }
-#player .chat-reply span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#player .chat-reply > span { flex: 1; min-width: 0; }
+#player .chat-reply small { display: block; color: #ff8b94; font-size: 11px; font-weight: 650; }
+#player .chat-reply #chat-reply-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #player .chat-reply button { border: 0; background: none; color: #fff; cursor: pointer; }
 #player .chat-quote {
   display: block;
@@ -1328,13 +1340,32 @@ body.fs-active #watch-download-progress,
 #player.is-fullscreen .chat,
 #player:fullscreen .chat {
   position: absolute;
-  top: 58px;
-  right: 12px;
-  bottom: 100px;
+  top: 52px;
+  right: 8px;
+  bottom: 78px;
   left: auto;
-  width: min(360px, 46%);
-  background: rgba(17, 17, 21, .94);
-  border-color: var(--color-border);
+  z-index: 14;
+  width: min(400px, calc(100% - 16px));
+  background: rgba(17, 17, 21, .96);
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  overflow: hidden;
+}
+@media (max-width: 700px) {
+  #player.is-fullscreen .chat,
+  #player:fullscreen .chat {
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    height: min(68%, 460px);
+    border-radius: 18px 18px 0 0;
+  }
+}
+#player.is-fullscreen.chat-open .chat-form,
+#player:fullscreen .chat-form {
+  margin-bottom: 8px;
 }
 #player.is-fullscreen .chat-head,
 #player:fullscreen .chat-head { display: flex; }
@@ -1389,6 +1420,14 @@ body.fs-active #watch-download-progress,
   #player .chat-form { margin: 0 10px 10px; }
   #player .chat-form input, #player .source-form input, #player #wr-library-search { font-size: 16px; }
   #player .chat-form input, #player .chat-form button { height: 44px; }
+  #player .chat-more {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    opacity: 0.85;
+  }
   #player #voice-toggle, #player #voice-mute { min-height: 44px; }
 
   #player .chrome { padding: 32px 8px 4px; }
@@ -1683,31 +1722,31 @@ body.fs-active #watch-download-progress,
 
 #player .film-reacts {
   position: absolute;
-  right: 32px;
-  top: 50%;
+  right: 10px;
+  bottom: 72px;
   z-index: 8;
   display: flex;
   flex-direction: column-reverse;
   align-items: center;
-  gap: 1px;
-  width: 16px;
-  height: 52px;
+  justify-content: flex-end;
+  gap: 2px;
+  width: 36px;
+  height: 108px;
   overflow: hidden;
   pointer-events: none;
-  transform: translateY(-50%);
 }
 #player .film-react {
-  font-size: 13px;
+  font-size: 26px;
   line-height: 1;
   opacity: 0;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, .7);
+  text-shadow: 0 2px 8px rgba(0, 0, 0, .55);
   will-change: transform, opacity;
-  animation: film-react-rise 1.6s cubic-bezier(.2, .7, .2, 1) forwards;
+  animation: film-react-rise 1.35s cubic-bezier(.2, .7, .2, 1) forwards;
 }
 @keyframes film-react-rise {
-  0% { transform: translate3d(0, 8px, 0) scale(.72); opacity: 0; }
-  16% { transform: translate3d(0, 0, 0) scale(1); opacity: .95; }
-  100% { transform: translate3d(0, -20px, 0) scale(.96); opacity: 0; }
+  0% { transform: translate3d(0, 26px, 0) scale(.72); opacity: 0; }
+  16% { transform: translate3d(0, 8px, 0) scale(1); opacity: 1; }
+  100% { transform: translate3d(0, -58px, 0) scale(.94); opacity: 0; }
 }
 #player .film-react-bar {
   position: absolute;
@@ -1755,8 +1794,43 @@ body.fs-active #watch-download-progress,
 }
 #player .film-react-bar button:active { transform: scale(.92); }
 #player #film-react-toggle { font-size: 13px; opacity: .78; }
-#player.chat-open .film-react-bar { right: auto; left: 4px; }
-#player.chat-open .film-reacts { right: auto; left: 32px; }
+body:has(#player.chat-typing) { overflow: hidden; }
+#player.chat-typing .wr-social {
+  position: fixed;
+  z-index: 80;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-width, 100%);
+  height: var(--vv-height, 100dvh);
+  margin: 0;
+  border-radius: 0;
+  background: var(--color-surface);
+}
+#player.chat-typing .wr-social-head,
+#player.chat-typing .wr-tabs { display: none; }
+#player.chat-typing .chat-head { display: flex; }
+#player.chat-typing .chat-close { display: inline-flex; }
+#player.chat-typing .chat-form { margin-bottom: calc(8px + env(safe-area-inset-bottom)); }
+#player.is-fullscreen.chat-typing .chat,
+#player:fullscreen.chat-typing .chat {
+  position: fixed;
+  top: calc(var(--vv-top, 0px) + 8px);
+  right: auto;
+  bottom: auto;
+  left: calc(var(--vv-left, 0px) + 8px);
+  width: calc(var(--vv-width, 100%) - 16px);
+  height: calc(var(--vv-height, 100dvh) - 16px);
+  z-index: 90;
+}
+#player.force-landscape.chat-typing .chat {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  width: auto;
+  height: auto;
+}
 @media (max-width: 899px), (max-height: 520px) {
   #player .film-react-menu,
   #player .film-react-menu[hidden] {
