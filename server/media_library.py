@@ -17,7 +17,7 @@ from datetime import datetime
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS media_items (
  id TEXT PRIMARY KEY,
- source_kind TEXT NOT NULL CHECK(source_kind IN ('library','link','upload','none')),
+ source_kind TEXT NOT NULL CHECK(source_kind IN ('library','link','upload','downloaded','none')),
  source_key TEXT,
  owner_id TEXT,
  origin_room_id TEXT,
@@ -260,6 +260,8 @@ def source_key(source):
         return "link", str(source["url"])
     if kind == "upload" and source.get("uploadId"):
         return "upload", str(source["uploadId"])
+    if kind == "downloaded" and source.get("mediaId"):
+        return "downloaded", str(source["mediaId"])
     return None
 
 
@@ -272,6 +274,7 @@ class MediaLibrary:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        self.allow_downloaded()
         self.images = social.DATA / "library-images"
         self.synced = {}
         self.depth = 0
@@ -305,6 +308,74 @@ class MediaLibrary:
 
     def run(self, sql, args=()):
         return self.db.execute(sql, args)
+
+    def allow_downloaded(self):
+        row = self.one("SELECT sql FROM sqlite_master WHERE type='table' AND name='media_items'")
+        if not row or "downloaded" in row["sql"]:
+            return
+        # Existing libraries were created with a CHECK that rejects downloaded files.
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self.db.executescript("""
+            CREATE TABLE media_items_new (
+             id TEXT PRIMARY KEY,
+             source_kind TEXT NOT NULL CHECK(source_kind IN ('library','link','upload','downloaded','none')),
+             source_key TEXT,
+             owner_id TEXT,
+             origin_room_id TEXT,
+             media_type TEXT NOT NULL CHECK(media_type IN ('movie','series','season','episode','video')),
+             title TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '',
+             poster TEXT NOT NULL DEFAULT '',
+             duration REAL NOT NULL DEFAULT 0,
+             release_year INTEGER,
+             parent_id TEXT,
+             ordinal INTEGER,
+             source_data TEXT NOT NULL DEFAULT '{}',
+             added_at REAL NOT NULL,
+             UNIQUE(source_kind, source_key)
+            );
+            INSERT INTO media_items_new SELECT * FROM media_items;
+            DROP TABLE media_items;
+            ALTER TABLE media_items_new RENAME TO media_items;
+            """)
+        finally:
+            self.db.execute("PRAGMA foreign_keys=ON")
+        broken = self.all("PRAGMA foreign_key_check")
+        if broken:
+            raise RuntimeError("Library migration left broken references.")
+
+    def downloaded_service(self):
+        getter = getattr(self.s, "get_downloaded_media", None)
+        return getter() if getter else None
+
+    def downloaded_item(self, media_id, user=None):
+        service = self.downloaded_service()
+        if not service or not isinstance(media_id, str):
+            return None
+        if user is not None and hasattr(service, "can_view") and not service.can_view(user):
+            return None
+        item = service.items.get(media_id)
+        if not item or not item.get("available"):
+            return None
+        return item
+
+    def downloaded_list(self, user):
+        service = self.downloaded_service()
+        if not service:
+            return []
+        if hasattr(service, "can_view") and not service.can_view(user):
+            return []
+        items = []
+        for item in service.items.values():
+            if item.get("available") and item.get("mediaId"):
+                items.append({
+                    "mediaId": item["mediaId"],
+                    "title": item.get("title") or "Media",
+                    "duration": float(item.get("duration") or 0),
+                })
+        items.sort(key=lambda item: item["title"].casefold())
+        return items
 
     def find_source(self, source):
         key = source_key(source)
@@ -446,6 +517,20 @@ class MediaLibrary:
                 data = {"kind": "link", "url": value, "playback": source.get("playback") or "file"}
                 origin = None
                 duration = 0
+            elif kind == "downloaded":
+                item = self.downloaded_item(value)
+                if not item:
+                    return None
+                title = item.get("title") or "Media"
+                data = {
+                    "kind": "downloaded", "mediaId": value, "playback": "file",
+                    "duration": float(item.get("duration") or 0),
+                    "height": ((item.get("video") or {}).get("height") or 0),
+                    "available": True,
+                    "browserCompatible": bool(item.get("browserCompatible", True)),
+                }
+                origin = None
+                duration = float(item.get("duration") or 0)
             else:
                 item = self.s.uploads.items.get(value) if self.s.uploads is not None else None
                 if not item:
@@ -473,6 +558,8 @@ class MediaLibrary:
             if not item or item.get("retired") or not item.get("published") or item["state"] != "ready":
                 return False
             return room is None or item["room"] == room["id"]
+        if row["source_kind"] == "downloaded":
+            return self.downloaded_item(row["source_key"]) is not None
         return True
 
     def media(self, user_id, media_id, required=True):
@@ -1185,6 +1272,21 @@ class MediaLibrary:
             source = dict(source)
         elif row["source_kind"] in ("library", "link"):
             source = json.loads(row["source_data"])
+        elif row["source_kind"] == "downloaded":
+            item = self.downloaded_item(row["source_key"])
+            if not item:
+                fail(409, f"{m['title']} is no longer available on the server.")
+            source = {
+                "kind": "downloaded",
+                "mediaId": row["source_key"],
+                "playback": "file",
+                "duration": float(item.get("duration") or 0),
+                "height": ((item.get("video") or {}).get("height") or 0),
+                "video": item.get("video"),
+                "audio": item.get("audio") or [],
+                "available": True,
+                "browserCompatible": bool(item.get("browserCompatible", True)),
+            }
         else:
             fail(400, "This item cannot be played.")
         source["title"] = m["title"]
@@ -1669,13 +1771,14 @@ class MediaLibrary:
                 })
         return result
 
-    def library_payload(self, user_id, warning=""):
+    def library_payload(self, user_id, warning="", user=None):
         with self.tx():
             self.ensure_watch_later(user_id)
         items = self.all_media(user_id)
         media_map = {m["id"]: m for m in items}
         result = {"media": items, "preferences": self.preferences(user_id),
-                  "savedQueues": self.saved_queues(user_id), "warning": warning}
+                  "savedQueues": self.saved_queues(user_id), "warning": warning,
+                  "downloaded": self.downloaded_list(user or {"id": user_id})}
         for kind in ("playlists", "collections"):
             result[kind] = [
                 self.group(user_id, kind, row["id"], media_map)
@@ -1692,7 +1795,7 @@ class MediaLibrary:
             media = self.find_source(source)
             if media:
                 return media["id"]
-            if source and source.get("kind") in ("link", "upload"):
+            if source and source.get("kind") in ("link", "upload", "downloaded"):
                 return self.ensure_source(source, user_id, room, visible=False)
             return None
         return self.media(user_id, data.get("mediaId"))["id"]
@@ -1756,7 +1859,7 @@ class MediaLibrary:
         if path == "/library" and method == "GET":
             warning = await self.sync_catalog(user, token)
             self.sync_uploads(user_id)
-            return self.s.json_response(200, self.library_payload(user_id, warning))
+            return self.s.json_response(200, self.library_payload(user_id, warning, user))
 
         if path == "/library/preferences" and method == "POST":
             value = boolean(data.get("autoNextEpisode"), "Automatic next episode")
@@ -1817,16 +1920,25 @@ class MediaLibrary:
                         item = self.save_metadata(user_id, mid, data)
                     await self.changed(user_id)
                     return self.s.json_response(200, {"media": item})
-                link = text(data.get("url"), "Video link", 4000, required=True)
-                existing = self.find_source({"kind": "link", "url": link})
-                if existing and self.media(user_id, existing["id"], required=False):
-                    return self.s.json_response(200, {"media": self.media(user_id, existing["id"]), "existing": True})
-                try:
-                    source = await asyncio.to_thread(self.s.probe_link, link)
-                except ValueError as error:
-                    fail(400, str(error))
-                except Exception:
-                    fail(400, "Could not open that video link.")
+                if data.get("downloadedId"):
+                    media_id = text(data.get("downloadedId"), "Downloaded media", 80, required=True)
+                    if not re.fullmatch(r"[a-f0-9-]{36}", media_id) or not self.downloaded_item(media_id, user):
+                        fail(404, "This downloaded media is no longer available.")
+                    source = {"kind": "downloaded", "mediaId": media_id}
+                    existing = self.find_source(source)
+                    if existing and self.media(user_id, existing["id"], required=False):
+                        return self.s.json_response(200, {"media": self.media(user_id, existing["id"]), "existing": True})
+                else:
+                    link = text(data.get("url"), "Video link", 4000, required=True)
+                    existing = self.find_source({"kind": "link", "url": link})
+                    if existing and self.media(user_id, existing["id"], required=False):
+                        return self.s.json_response(200, {"media": self.media(user_id, existing["id"]), "existing": True})
+                    try:
+                        source = await asyncio.to_thread(self.s.probe_link, link)
+                    except ValueError as error:
+                        fail(400, str(error))
+                    except Exception:
+                        fail(400, "Could not open that video link.")
 
             with self.tx():
                 if source:

@@ -400,6 +400,61 @@ class MediaLibraryTests(unittest.TestCase):
         self.assertEqual(self.s.user_room("a")["id"], second)
         self.req("POST", f"/rooms/{first}/join", status=404)
 
+    def test_downloaded_media_joins_a_playlist_and_plays(self):
+        media_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        catalog = types.SimpleNamespace(items={
+            media_id: {
+                "mediaId": media_id, "title": "Part 1", "duration": 42,
+                "available": True, "browserCompatible": True,
+                "video": {"height": 720}, "audio": [],
+            },
+        })
+        catalog.can_view = lambda user: True
+        self.s.get_downloaded_media = lambda: catalog
+
+        library = self.req("GET", "/library")
+        self.assertEqual(library["downloaded"][0]["mediaId"], media_id)
+        self.assertNotIn("url", library["downloaded"][0])
+        saved = self.req("POST", "/library/media", {"type": "video", "downloadedId": media_id})["media"]
+        self.assertEqual(saved["sourceKind"], "downloaded")
+        self.assertEqual(saved["sourceId"], media_id)
+        playlist = self.create(name="Parts", mediaIds=[saved["id"]])
+        self.assertEqual(playlist["items"][0]["mediaId"], saved["id"])
+        started = self.queue("start", playlistId=playlist["id"])["room"]
+        self.assertEqual(started["source"]["kind"], "downloaded")
+        self.assertEqual(started["source"]["mediaId"], media_id)
+        self.assertEqual(started["source"]["title"], "Part 1")
+
+        self.s.library.db.close()
+        path = self.s.DATA / "library.sqlite3"
+        path.unlink()
+        for suffix in ("-wal", "-shm"):
+            extra = path.with_name(path.name + suffix)
+            if extra.exists():
+                extra.unlink()
+        raw = sqlite3.connect(str(path))
+        raw.executescript("""
+            CREATE TABLE media_items (
+             id TEXT PRIMARY KEY,
+             source_kind TEXT NOT NULL CHECK(source_kind IN ('library','link','upload','none')),
+             source_key TEXT, owner_id TEXT, origin_room_id TEXT,
+             media_type TEXT NOT NULL CHECK(media_type IN ('movie','series','season','episode','video')),
+             title TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '', poster TEXT NOT NULL DEFAULT '',
+             duration REAL NOT NULL DEFAULT 0, release_year INTEGER, parent_id TEXT, ordinal INTEGER,
+             source_data TEXT NOT NULL DEFAULT '{}', added_at REAL NOT NULL,
+             UNIQUE(source_kind, source_key)
+            );
+            INSERT INTO media_items(id,source_kind,source_key,media_type,title,added_at)
+            VALUES('keep-1','link','https://example.com/keep.mp4','video','Keep',1);
+        """)
+        raw.close()
+        self.s.library = None
+        migrated = self.s.get_library()
+        sql = migrated.one("SELECT sql FROM sqlite_master WHERE name='media_items'")["sql"]
+        self.assertIn("downloaded", sql)
+        self.assertEqual(migrated.one("SELECT title FROM media_items WHERE id='keep-1'")["title"], "Keep")
+
     def test_transaction_rolls_back(self):
         p = self.create(mediaIds=["jf-m1"])
         self.action(p, "add", mediaIds=["jf-m2", "missing"], status=404)

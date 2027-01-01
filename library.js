@@ -1011,17 +1011,48 @@
     });
   }
 
+  function downloadedLibraryId(mediaId) {
+    for (const item of media.values()) {
+      if (item.sourceKind === "downloaded" && item.sourceId === mediaId) return item.id;
+    }
+    return "";
+  }
+
+  async function saveDownloaded(mediaId) {
+    const existingId = downloadedLibraryId(mediaId);
+    if (existingId) return existingId;
+    const result = await post("/library/media", { type: "video", downloadedId: mediaId });
+    return result.media.id;
+  }
+
   function pickMedia(g) {
     openDialog(`Add media to ${g.name}`, (body) => {
-      const query = input("search", "", { placeholder: "Search your library", "aria-label": "Search media to add" });
+      const query = input("search", "", { placeholder: "Search your library or server", "aria-label": "Search media to add" });
       const list = el("div", "lib-picker-list");
       const selected = new Set();
+      const saved = new Set();
       const existing = new Set(g.items.map((e) => e.mediaId));
+      const link = input("url", "", { placeholder: "https://example.com/video.mp4", "aria-label": "Video link" });
+      const status = el("p", "lib-muted");
+      status.hidden = true;
+      const syncAdd = () => disable(add, !(selected.size || saved.size || link.value.trim()));
       const add = btn("Add selected", async () => {
-        if (!selected.size) return;
-        const result = await groupAction(g, "add", { mediaIds: [...selected] });
-        closeDialog();
-        showToast(`Added ${count(result.added, "item")} to ${g.name}`, false);
+        const mediaIds = [...selected];
+        try {
+          for (const mediaId of saved) mediaIds.push(await saveDownloaded(mediaId));
+          const url = link.value.trim();
+          if (url) {
+            const created = await post("/library/media", { type: "video", url });
+            mediaIds.push(created.media.id);
+          }
+          if (!mediaIds.length) return;
+          const result = await groupAction(g, "add", { mediaIds });
+          closeDialog();
+          showToast(`Added ${count(result.added, "item")} to ${g.name}`, false);
+        } catch (err) {
+          report(err);
+          syncAdd();
+        }
       }, "lib-primary");
       disable(add);
       const candidates = [...media.values()].filter((m) => {
@@ -1032,6 +1063,24 @@
       const paint = () => {
         const q = wNormalize(query.value);
         list.replaceChildren();
+        if (g.kind === "playlists") {
+          for (const item of (data && data.downloaded) || []) {
+            if (downloadedLibraryId(item.mediaId)) continue;
+            if (q && !wNormalize(item.title).includes(q)) continue;
+            const row = el("label", "lib-picker-row");
+            const box = input("checkbox");
+            box.checked = saved.has(item.mediaId);
+            box.addEventListener("change", () => {
+              if (box.checked) saved.add(item.mediaId); else saved.delete(item.mediaId);
+              syncAdd();
+            });
+            const copy = el("span", "lib-row-copy");
+            copy.append(txt("strong", "", item.title), el("small", "lib-muted",
+              ["On the server", item.duration ? duration(item.duration) : ""].filter(Boolean).join(" · ")));
+            row.append(box, art({ id: item.mediaId, title: item.title }, "lib-thumb"), copy);
+            list.append(row);
+          }
+        }
         for (const m of candidates) {
           if (q && !matches(m, q)) continue;
           const already = existing.has(m.id);
@@ -1041,21 +1090,78 @@
           box.disabled = already;
           box.addEventListener("change", () => {
             if (box.checked) selected.add(m.id); else selected.delete(m.id);
-            disable(add, !selected.size);
+            syncAdd();
           });
           const copy = el("span", "lib-row-copy");
           copy.append(txt("strong", "", m.title), el("small", "lib-muted",
-            already ? "Already added" : [TYPE[m.type], episodeLabel(m), m.duration ? duration(m.duration) : ""].filter(Boolean).join(" · ")));
+            already ? "Already added" : [TYPE[m.type], episodeLabel(m),
+              m.sourceKind === "downloaded" ? "On the server" : "",
+              m.duration ? duration(m.duration) : ""].filter(Boolean).join(" · ")));
           row.append(box, art(m, "lib-thumb"), copy);
           list.append(row);
         }
         if (!list.children.length) list.append(el("p", "lib-muted", "No matching media."));
       };
       query.addEventListener("input", paint);
+      link.addEventListener("input", syncAdd);
       paint();
+      const save = btn("Save on server", async () => {
+        const url = link.value.trim();
+        if (!url || !session) return;
+        save.disabled = true;
+        status.hidden = false;
+        status.textContent = "Saving on the server…";
+        try {
+          const response = await fetch("/downloader/api/downloads", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          });
+          const started = await response.json().catch(() => null);
+          const jobId = started && (started.id || started.media_id);
+          if (!response.ok || !jobId) {
+            const detail = started && started.error;
+            throw new Error((typeof detail === "string" ? detail : detail && detail.message)
+              || "Could not save that link on the server.");
+          }
+          for (let i = 0; i < 1800; i += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 4000));
+            const progressUrl = room
+              ? `/downloader/api/progress?room=${encodeURIComponent(room.id)}`
+              : "/downloader/api/progress";
+            const progress = await fetch(progressUrl, { headers: { Authorization: `Bearer ${session.token}` } });
+            const progressData = await progress.json().catch(() => null);
+            if (!progress.ok) throw new Error("Could not check the save progress.");
+            const job = progressData && Array.isArray(progressData.items)
+              ? progressData.items.find((item) => item.id === jobId || item.media_id === jobId)
+              : null;
+            if (!job) continue;
+            if (job.status === "failed") throw new Error("Could not save that link on the server.");
+            if (job.status === "completed" && job.media_id) {
+              const mediaId = await saveDownloaded(job.media_id);
+              await groupAction(g, "add", { mediaIds: [mediaId] });
+              closeDialog();
+              showToast(`Saved on the server and added to ${g.name}`, false);
+              return;
+            }
+            const pct = Number.isFinite(Number(job.progress_percent))
+              ? Math.min(100, Math.round(Number(job.progress_percent))) : 0;
+            status.textContent = `Saving on the server · ${pct}%`;
+          }
+          throw new Error("Saving on the server is taking too long. Open this playlist and try again.");
+        } catch (err) {
+          status.textContent = err.message || "Could not save that link on the server.";
+          report(err);
+        } finally {
+          save.disabled = false;
+        }
+      });
       const actions = el("div", "lib-actions lib-dialog-actions");
-      actions.append(btn("Cancel", closeDialog), add);
-      body.append(query, list, actions);
+      if (g.kind === "playlists") actions.append(btn("Cancel", closeDialog), save, add);
+      else actions.append(btn("Cancel", closeDialog), add);
+      body.append(query, list);
+      if (g.kind === "playlists") body.append(field("Video link", link), status);
+      body.append(actions);
     }, "lib-wide-dialog");
   }
 
@@ -1068,7 +1174,7 @@
       const sourceMode = select([
         ["link", "Direct video link"],
         ["existing", "Existing library video"],
-        ...(room && room.source && ["library", "link", "upload"].includes(room.source.kind)
+        ...(room && room.source && ["library", "link", "upload", "downloaded"].includes(room.source.kind)
           ? [["room", "Current room video"]] : []),
       ], "link");
       const link = input("url", "", { placeholder: "https://example.com/video.mp4" });
@@ -1746,6 +1852,7 @@
       if (s.kind === "library" && m.sourceKind === "library" && m.sourceId === String(s.itemId)) return m;
       if (s.kind === "link" && m.sourceKind === "link" && m.source.url === s.url) return m;
       if (s.kind === "upload" && m.sourceKind === "upload" && m.sourceId === s.uploadId) return m;
+      if (s.kind === "downloaded" && m.sourceKind === "downloaded" && m.sourceId === s.mediaId) return m;
     }
     return null;
   }
