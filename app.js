@@ -2941,6 +2941,7 @@ async function startVoice() {
   }
   const generation = ++voiceGeneration;
   const roomId = room.id;
+  await loadIceServers();
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
   if (generation !== voiceGeneration || !room || room.id !== roomId || !canInRoom("voice")) {
     stream.getTracks().forEach((track) => track.stop());
@@ -2975,10 +2976,22 @@ function stopVoice(notify = true) {
   if (notify !== false && room) sendSocket({ type: "voice", roomId: room.id, joined: false });
 }
 
+let iceServers = [{ urls: "stun:watch.amintvk.ir:3478" }];
+
+async function loadIceServers() {
+  try {
+    const data = await social("/ice");
+    if (Array.isArray(data.iceServers) && data.iceServers.length) iceServers = data.iceServers;
+  } catch {
+    iceServers = [{ urls: "stun:watch.amintvk.ir:3478" }];
+  }
+}
+
 function peerConnection(userId) {
   if (peers.has(userId)) return peers.get(userId);
   const roomId = room.id;
-  const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  // Voice stays on this server when international routes are down.
+  const pc = new RTCPeerConnection({ iceServers });
   voiceStream.getTracks().forEach((track) => pc.addTrack(track, voiceStream));
   pc.onicecandidate = (event) => {
     if (event.candidate) sendSocket({ type: "signal", roomId, to: userId, data: { candidate: event.candidate } });

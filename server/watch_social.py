@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import ipaddress
 import math
 import json
@@ -664,6 +665,35 @@ async def activity_loop():
         except Exception as error:
             print(f"Activity update error: {type(error).__name__}", flush=True)
         await asyncio.sleep(2)
+
+
+def turn_secret():
+    path = Path(os.environ.get("WATCH_TURN_CONF", "/opt/matrix/coturn/turnserver.conf"))
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("static-auth-secret"):
+            return stripped.split("=", 1)[-1].strip()
+    return ""
+
+
+def ice_servers(user):
+    host = os.environ.get("WATCH_TURN_HOST", "watch.amintvk.ir")
+    servers = [{"urls": f"stun:{host}:3478"}]
+    secret = turn_secret()
+    if not secret or not user:
+        return servers
+    username = f"{int(time.time()) + 6 * 3600}:{user['id']}"
+    password = base64.b64encode(hmac.new(secret.encode(), username.encode(), hashlib.sha1).digest()).decode()
+    servers.append({
+        "urls": [f"turn:{host}:3478?transport=udp", f"turn:{host}:3478?transport=tcp"],
+        "username": username,
+        "credential": password,
+    })
+    return servers
 
 
 def start_activity():
@@ -1350,12 +1380,16 @@ async def handle_api(method, path, headers, body):
             (path == "/me" and method == "GET")
             or (join and join.group(1) == user["roomId"] and method == "POST")
             or (info and info.group(1) == user["roomId"] and method == "GET")
+            or (path == "/ice" and method == "GET")
         )
         if not allowed:
             return json_response(403, {"error": "Guests can only watch this room."})
 
     if path == "/library" or path.startswith("/library/") or re.fullmatch(r"/rooms/[A-Za-z0-9]+/queue", path):
         return await get_library().api(method, path, headers, body, user)
+
+    if path == "/ice" and method == "GET":
+        return json_response(200, {"iceServers": ice_servers(user)})
 
     if path == "/me" and method == "GET":
         profile = public_profile(user["id"], user["username"])

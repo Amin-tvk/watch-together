@@ -372,6 +372,17 @@ class PlaybackSyncTests(UploadTests):
         self.assertEqual(seen["userId"], "b")
         self.assertEqual(seen["roomId"], self.room)
 
+    def test_ice_servers_stay_on_this_server(self):
+        status, _, body = self.request("GET", "/ice", token=None)
+        self.assertEqual(status, 401)
+        status, _, body = self.request("GET", "/ice", token="token-a")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        urls = json.dumps(payload)
+        self.assertIn("stun:watch.amintvk.ir:3478", urls)
+        self.assertNotIn("google", urls)
+        self.assertNotIn("static-auth-secret", urls)
+
     def test_download_activity_hides_source_links(self):
         job = self.social.clean_download_job({
             "id": "7bb74825-e2d6-42f5-9955-3146d934e51f",
