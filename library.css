@@ -119,6 +119,7 @@
 .lib-description { color: #c5c0c6; font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .lib-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .lib-tag { padding: 4px 9px; border: 1px solid var(--lib-border); border-radius: 999px; color: #c5c0c6; font-size: 11px; }
+.lib-row-copy > .lib-tag { align-self: start; }
 .lib-settings { display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap; padding: 12px 15px; margin-bottom: 18px; background: var(--lib-surface); border: 1px solid var(--lib-border); border-radius: 12px; }
 .lib-settings .lib-field { display: flex; align-items: center; gap: 10px; }
 .lib-check { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; min-height: 30px; }

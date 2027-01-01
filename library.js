@@ -1011,6 +1011,15 @@
     });
   }
 
+  function sourceLabel(m) {
+    if (!m) return "";
+    if (m.sourceKind === "downloaded") return "On the server";
+    if (m.sourceKind === "upload") return "Uploaded";
+    if (m.sourceKind === "link") return "Link";
+    if (m.sourceKind === "library") return "Library";
+    return "";
+  }
+
   function downloadedLibraryId(mediaId) {
     for (const item of media.values()) {
       if (item.sourceKind === "downloaded" && item.sourceId === mediaId) return item.id;
@@ -1094,8 +1103,7 @@
           });
           const copy = el("span", "lib-row-copy");
           copy.append(txt("strong", "", m.title), el("small", "lib-muted",
-            already ? "Already added" : [TYPE[m.type], episodeLabel(m),
-              m.sourceKind === "downloaded" ? "On the server" : "",
+            already ? "Already added" : [TYPE[m.type], episodeLabel(m), sourceLabel(m),
               m.duration ? duration(m.duration) : ""].filter(Boolean).join(" · ")));
           row.append(box, art(m, "lib-thumb"), copy);
           list.append(row);
@@ -1736,6 +1744,8 @@
       const copy = el("div", "lib-row-copy");
       copy.append(btn(m.title, () => openMedia(m), "lib-card-title"));
       const series = m.type === "episode" ? seriesOf(m) : null;
+      const state = sourceLabel(m);
+      if (state) copy.append(el("span", "lib-tag", state));
       copy.append(txt("small", "lib-muted", [
         series ? `${series.title} · ${episodeLabel(m)}` : TYPE[m.type],
         m.duration ? duration(m.duration) : "",
