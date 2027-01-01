@@ -65,6 +65,10 @@ playback_sessions = {}
 lock = asyncio.Lock()
 uploads = None
 library = None
+download_jobs = []
+activity_task = None
+DOWNLOAD_ACTIVE = {"queued", "validating", "downloading", "verifying"}
+DOWNLOAD_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 def get_library():
@@ -527,6 +531,145 @@ def room_summary(room, hosts=None):
         } if schedule else None,
         "private": bool(room.get("private")),
     }
+
+
+def activity_text(value, limit=120):
+    return "".join(char for char in str(value or "") if char.isprintable()).strip()[:limit]
+
+
+def person_label(user_id):
+    if str(user_id).startswith("guest-"):
+        return guest_name(user_id) or "Guest"
+    stored = profiles().get(user_id, {})
+    return stored.get("displayName") or stored.get("username") or "Someone"
+
+
+def clean_download_job(job):
+    if not isinstance(job, dict):
+        return None
+    job_id = job.get("id")
+    status = job.get("status")
+    if not isinstance(job_id, str) or not DOWNLOAD_ID.fullmatch(job_id) or status not in DOWNLOAD_ACTIVE:
+        return None
+    if job.get("deleted") or job.get("deletion_pending"):
+        return None
+    progress = job.get("progress_percent")
+    try:
+        progress = max(0, min(100, int(float(progress))))
+    except (TypeError, ValueError):
+        progress = 0
+    title = activity_text(job.get("filename") or job.get("title") or "Media")
+    return {
+        "kind": "download",
+        "id": job_id,
+        "title": title or "Media",
+        "status": status,
+        "progress": progress,
+    }
+
+
+def fetch_download_jobs():
+    if os.environ.get("WATCH_DOWNLOADER_ENABLED", "false").lower() not in {"1", "true", "yes"}:
+        return []
+    base = os.environ.get("WATCH_DOWNLOADER_URL", "http://127.0.0.1:18100").rstrip("/")
+    token_file = os.environ.get("WATCH_DOWNLOADER_TOKEN_FILE", "/etc/watch-downloader/token")
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return []
+    try:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+        if not token:
+            return []
+        request = urllib.request.Request(
+            base + "/api/v1/downloads?limit=20",
+            headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.loads(response.read(512 * 1024))
+    except (OSError, ValueError, urllib.error.URLError, urllib.error.HTTPError):
+        return []
+    items = []
+    for raw in payload.get("items", []) if isinstance(payload, dict) else []:
+        job = clean_download_job(raw)
+        if job:
+            items.append(job)
+    return items
+
+
+def activity_for(user):
+    items = []
+    media = uploads
+    if media is not None:
+        for item in media.items.values():
+            if item.get("retired"):
+                continue
+            busy = item["state"] in ("uploading", "queued", "processing") or (
+                item["state"] == "ready" and not item.get("complete", True)
+            )
+            if not busy:
+                continue
+            room = rooms.get(item["room"])
+            if not room or not can_see_room(room, user["id"]):
+                continue
+            if user.get("guest") and user.get("roomId") != room["id"]:
+                continue
+            status = "processing" if item["state"] == "ready" else item["state"]
+            items.append({
+                "kind": "upload",
+                "roomId": room["id"],
+                "roomName": activity_text(room.get("name"), 80),
+                "title": activity_text(item.get("title"), 80) or "Video",
+                "status": status,
+                "progress": max(0, min(100, int(item.get("progress") or 0))),
+                "by": person_label(item.get("owner")),
+            })
+    if not user.get("guest") or user.get("roomId"):
+        items.extend(download_jobs)
+    return items[:8]
+
+
+async def publish_activity():
+    sent = set()
+    for client in list(clients.values()):
+        user = client["user"]
+        if user["id"] in sent:
+            continue
+        sent.add(user["id"])
+        await send_to_user(user["id"], {"type": "activity", "items": activity_for(user)})
+
+
+async def refresh_downloads():
+    global download_jobs
+    download_jobs = await asyncio.to_thread(fetch_download_jobs)
+
+
+async def activity_loop():
+    previous = None
+    while True:
+        try:
+            await refresh_downloads()
+            media = uploads.items.values() if uploads is not None else []
+            signature = json.dumps([
+                download_jobs,
+                [
+                    [item.get("id"), item.get("state"), item.get("progress"), item.get("complete"), item.get("retired")]
+                    for item in media
+                ],
+            ], sort_keys=True)
+            if signature != previous:
+                previous = signature
+                await publish_activity()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            print(f"Activity update error: {type(error).__name__}", flush=True)
+        await asyncio.sleep(2)
+
+
+def start_activity():
+    global activity_task
+    if activity_task is None:
+        activity_task = asyncio.create_task(activity_loop())
 
 
 def room_poster_key(room):
@@ -2500,6 +2643,7 @@ async def handle_ws(reader, writer, headers, query):
         "rooms": room_list(user["id"]),
         "friends": friends_payload(user["id"]),
         "room": room_state(current) if current else None,
+        "activity": activity_for(user),
     }, ensure_ascii=False))
     await broadcast({"type": "presence", "people": presence_list()}, skip=client_id)
 
@@ -2791,6 +2935,7 @@ async def main():
     except Exception as error:
         print(f"Upload service could not start: {type(error).__name__}: {error}", flush=True)
     get_library().start()
+    start_activity()
     server = await asyncio.start_server(handle, HOST, PORT)
     async with server:
         await server.serve_forever()

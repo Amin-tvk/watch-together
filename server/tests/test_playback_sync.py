@@ -372,6 +372,44 @@ class PlaybackSyncTests(UploadTests):
         self.assertEqual(seen["userId"], "b")
         self.assertEqual(seen["roomId"], self.room)
 
+    def test_download_activity_hides_source_links(self):
+        job = self.social.clean_download_job({
+            "id": "7bb74825-e2d6-42f5-9955-3146d934e51f",
+            "status": "downloading",
+            "filename": "movie.mkv",
+            "progress_percent": 41.8,
+            "url": "https://example.invalid/private-source",
+            "source_url": "https://example.invalid/private-source",
+        })
+        self.assertEqual(job["title"], "movie.mkv")
+        self.assertEqual(job["progress"], 41)
+        self.assertNotIn("url", job)
+        self.assertNotIn("source_url", job)
+        self.assertIsNone(self.social.clean_download_job({
+            "id": "7bb74825-e2d6-42f5-9955-3146d934e51f",
+            "status": "completed",
+            "filename": "movie.mkv",
+        }))
+
+    def test_upload_activity_is_visible_to_other_users(self):
+        watcher = self.connect("token-b")
+        self.assertEqual(self.api("join", token="token-b")[0], 200)
+        data = (self.fixtures / "direct.mp4").read_bytes()
+        sock = self.raw_upload("direct.mp4", len(data), data[:200])
+        try:
+            message = watcher.receive(lambda item: item.get("type") == "activity" and item.get("items"))
+            upload = next(item for item in message["items"] if item.get("kind") == "upload")
+            self.assertEqual(upload["roomId"], self.room)
+            self.assertEqual(upload["status"], "uploading")
+            self.assertEqual(upload["by"], "a")
+            self.assertNotIn("url", upload)
+        finally:
+            sock.close()
+            wait_for(lambda: not any(
+                item["room"] == self.room and item["state"] == "uploading" and not item.get("retired")
+                for item in self.media.items.values()
+            ), 8)
+
     def test_viewer_progress_is_visible_to_the_host(self):
         self.assertEqual(self.select()[0], 200)
         host = self.connect()

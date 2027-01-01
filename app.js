@@ -176,6 +176,7 @@ function show(name) {
     syncBrowseNavigation();
     renderContinueWatching();
   }
+  renderActivity(activityItems);
 }
 
 function menusOpen() {
@@ -567,19 +568,11 @@ function paintContinue() {
 let adminSeen = new Map();
 
 function formatLastSeen(stamp) {
-  const at = Number(stamp) * 1000;
-  if (!Number.isFinite(at) || at <= 0) return "";
-  const delta = Date.now() - at;
-  if (delta < 60_000) return "Last seen just now";
-  if (delta < 3_600_000) return `Last seen ${Math.max(1, Math.round(delta / 60_000))} min ago`;
-  const date = new Date(at);
-  const now = new Date();
+  const date = new Date(Number(stamp) * 1000);
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return "";
   const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  if (date.toDateString() === now.toDateString()) return `Last seen today at ${time}`;
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return `Last seen yesterday at ${time}`;
-  return `Last seen ${date.toLocaleDateString()} at ${time}`;
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString()} ${time}`;
 }
 
 function adminLastSeenText(userId, stamp) {
@@ -598,9 +591,13 @@ async function loadAdminSeen() {
 }
 
 function personStatus(person) {
+  if (profile && profile.admin) {
+    if (person.online === false) return adminLastSeenText(person.userId, person.lastSeen) || "Offline";
+    return "Online";
+  }
   if (person.roomName) return `Watching ${person.roomName}`;
   if (person.voice) return "In voice";
-  if (person.online === false) return adminLastSeenText(person.userId, person.lastSeen) || "Offline";
+  if (person.online === false) return "Offline";
   return "Online";
 }
 
@@ -2706,6 +2703,56 @@ function syncChrome() {
   renderHostViews();
 }
 
+let activityItems = [];
+
+function activityLabel(item) {
+  const title = item.title || "Media";
+  const percent = Number.isFinite(Number(item.progress)) ? ` · ${Math.round(Number(item.progress))}%` : "";
+  if (item.kind === "download") {
+    const labels = {
+      queued: "Waiting to download",
+      validating: "Checking download",
+      downloading: "Downloading",
+      verifying: "Preparing download",
+    };
+    return `${labels[item.status] || "Downloading"} ${title}${percent}`;
+  }
+  const who = item.by ? `${item.by} is ` : "";
+  const labels = {
+    uploading: "uploading",
+    queued: "waiting to prepare",
+    processing: "preparing",
+  };
+  const action = labels[item.status] || "preparing";
+  const roomName = item.roomName ? ` in ${item.roomName}` : "";
+  return `${who}${action} ${title}${roomName}${percent}`;
+}
+
+function renderActivity(items) {
+  activityItems = Array.isArray(items) ? items.slice(0, 4) : [];
+  window.watchActivity = activityItems;
+  const box = document.getElementById("watch-activity");
+  if (!box) return;
+  const visible = Boolean(session) && screenName !== "login" && screenName !== "setup" && activityItems.length;
+  box.hidden = !visible;
+  box.replaceChildren(...activityItems.map((item) => {
+    const row = document.createElement("div");
+    row.className = "watch-activity-item";
+    const text = document.createElement("span");
+    text.textContent = activityLabel(item);
+    row.appendChild(text);
+    if (["uploading", "downloading", "processing", "verifying"].includes(item.status)) {
+      const bar = document.createElement("progress");
+      bar.max = 100;
+      bar.value = Math.max(0, Math.min(100, Number(item.progress) || 0));
+      bar.setAttribute("aria-label", activityLabel(item));
+      row.appendChild(bar);
+    }
+    return row;
+  }));
+  if (screenName === "home" && typeof renderRooms === "function") renderRooms(rooms);
+}
+
 function renderHostViews() {
   const box = document.getElementById("host-views");
   if (!box) return;
@@ -2782,6 +2829,7 @@ function connectSocket() {
       renderRooms(data.rooms || []);
       if (data.friends) renderFriends(data.friends);
       loadAdminSeen().catch(() => {});
+      renderActivity(data.activity || []);
       if (data.room) {
         if (room && room.id === data.room.id && playbackTime() > 1) {
           rememberLocalPlace();
@@ -2805,6 +2853,7 @@ function connectSocket() {
       if ((data.incoming || []).length > before) showToast("New friend request", false);
     }
     if (data.type === "rooms") renderRooms(data.rooms || []);
+    if (data.type === "activity") renderActivity(data.items || []);
     if (data.type === "library-changed" && window.WatchLibrary) WatchLibrary.libraryChanged();
     if (data.type === "subtitle-added" && window.WatchLinkSubtitles) WatchLinkSubtitles.received(data);
     if (data.type === "room" && room && data.room && data.room.id === room.id) await enterRoom(data.room);
@@ -3310,7 +3359,7 @@ function renderUploadStatus(upload) {
     processing: "Preparing",
   };
   if (labels[upload.status]) {
-    const percent = upload.status === "processing" ? ` · ${upload.progress || 0}%` : "";
+    const percent = ["uploading", "processing"].includes(upload.status) ? ` · ${upload.progress || 0}%` : "";
     status.textContent = `${labels[upload.status]} ${upload.title}${percent}`;
     progress.hidden = false;
     progress.value = upload.progress || 0;

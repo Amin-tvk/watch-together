@@ -429,6 +429,12 @@ function wRoomCard(entry, manage) {
   const body = wEl("div", "w-room-body");
   body.appendChild(wText("h3", "w-room-title", entry.private ? `${entry.name} · Private` : entry.name));
   body.appendChild(wText("p", "w-room-media", entry.title || "No video selected yet"));
+  const activity = (window.watchActivity || []).find((item) => item.kind === "upload" && item.roomId === entry.id);
+  if (activity) {
+    const percent = Number.isFinite(Number(activity.progress)) ? ` · ${Math.round(Number(activity.progress))}%` : "";
+    const verb = activity.status === "uploading" ? "Uploading" : "Preparing";
+    body.appendChild(wText("p", "w-room-activity", `${verb} ${activity.title || "video"}${percent}`));
+  }
   if (entry.schedule) {
     const line = wEl("p", "w-room-schedule");
     line.append(wIcon("clock"), wEl("span", "w-room-schedule-text"));
@@ -569,6 +575,7 @@ function renderRooms(list) {
       item && [item.Id, item.ImageTags, item.BackdropImageTags, item.RunTimeTicks],
       [host.userId, host.displayName, host.avatar],
       wRoomParticipants(entry).map((person) => [person.userId, person.displayName, person.username, person.avatar]),
+      (window.watchActivity || []).filter((item) => item.kind === "upload" && item.roomId === entry.id),
     ];
   });
 

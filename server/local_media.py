@@ -327,6 +327,9 @@ class LocalMedia:
             "roomId": room["id"],
             "upload": self.public(item),
         })
+        publish = getattr(self.s, "publish_activity", None)
+        if publish:
+            await publish()
 
     async def handle(self, reader, writer, method, path, headers, query, raw_headers=b""):
         try:
@@ -368,6 +371,9 @@ class LocalMedia:
                 await self.s.broadcast_room(room, {
                     "type": "upload", "roomId": room["id"], "upload": self.public(item)
                 })
+                publish = getattr(self.s, "publish_activity", None)
+                if publish:
+                    await publish()
                 await self.clear_source_if_needed(item)
                 self.cleanup()
                 writer.write(response(200, {"ok": True}))
@@ -559,6 +565,11 @@ class LocalMedia:
                             raise MediaError(415, "The file content does not match its video format.")
                     await asyncio.to_thread(output.write, chunk)
                     item["updated"] = time.time()
+                    if expected:
+                        item["progress"] = max(0, min(99, int(item["received"] * 100 / expected)))
+                    if time.time() - item.get("notified", 0) >= 1:
+                        item["notified"] = time.time()
+                        await self.notify(item)
                     if item["received"] - last_check >= 16 * 1024 * 1024:
                         last_check = item["received"]
                         await asyncio.to_thread(self.check_space, 0, None, True)
